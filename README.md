@@ -7,7 +7,7 @@
 - **随时随地能登录**：用设备码模式，终端直接显示用户码和授权地址。不需要起本地 HTTP 服务收回调，所以在容器、SSH 会话、无公网 IP 的机器上都能用。
 - **令牌自己续期**：工具在本地判定 `access_token` 过期后自动用 `refresh_token` 换新
 
-受百度网盘开放平台限制，应用只能读写自己的应用目录。所以 `bd:` 指的是 `/apps/{appname}`，在网盘里看到的位置是“我的应用数据/{appname}”。
+受百度网盘开放平台限制，应用只能读写自己的应用目录。所以 `bd:` 指的是应用目录 `/apps/cdsync`，在网盘里看到的位置是“我的应用数据/cdsync”。
 
 ## 准备
 
@@ -20,6 +20,8 @@ export BAIDU_SECRET_KEY=你的SecretKey
 ```
 
 3. 要求 Go 1.26+。
+
+另有一个可选的环境变量 `CDSYNC_CONFIG_DIR`，用来改配置目录（默认 `~/.config/cdsync`）。
 
 ## 构建
 
@@ -38,7 +40,7 @@ cdsync login
 cdsync copy ~/Documents bd:
 cdsync copy ~/Documents bd:backups --transfers 4
 cdsync copy ~/Documents bd: --dry-run
-cdsync copy ~/Photos bd: --include .jpg,.png,.heic --exclude .tmp --progress
+cdsync copy ~/Photos bd: --include "*.jpg" --include "*.heic" --exclude "*.tmp"
 
 # 查看配额信息 / 网盘目录 / 登出
 cdsync about
@@ -47,6 +49,21 @@ cdsync logout
 ```
 
 `copy` 的源必须是目录。`--transfers` 是并发上传数，默认 3，取值 1–8。
+
+`copy` 总会显示进度，不需要额外选项。每个文件复制完记一行（路径、大小、用时、速度；跳过和失败的也记一行），底部就地刷新进度区（已传输 / 总量、文件数、用时、速度，以及正在复制的文件），结束时留一行结算。输出不是终端时不刷新进度区，只保留逐文件的行和结算行。
+
+### 过滤规则
+
+`--include` 和 `--exclude` 的规则与 [rclone](https://rclone.org/filtering/) 相同。每个选项带一条规则，可以重复：
+
+```bash
+cdsync copy ~/Photos bd: --include "*.jpg" --include "*.png" --include "*.heic" --exclude "*.tmp"
+```
+
+- **语法是 glob，区分大小写**：`*` 匹配不含 `/` 的任意字符，`**` 匹配含 `/` 的任意字符，`?` 匹配单个字符，`[a-z]` 是字符类，`{jpg,png}` 是备选项，`\` 用来转义。
+- **以 `/` 开头的规则只匹配源目录的顶层**。不以 `/` 开头的规则匹配路径末尾的完整一段：`file.jpg` 匹配 `file.jpg` 和 `dir/file.jpg`，不匹配 `afile.jpg`。
+- **以 `/` 结尾的规则是目录规则**，只决定要不要进入这个目录，目录里的文件仍要匹配文件规则。要包含整个目录，写 `dir/**`。
+- **先检查全部 `--include`，再检查全部 `--exclude`**，第一条匹配的规则生效。给了 `--include` 时，没被任何规则匹配到的文件都被排除。
 
 ## 退出码
 
