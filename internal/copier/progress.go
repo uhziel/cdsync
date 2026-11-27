@@ -95,6 +95,26 @@ func newDisplay(out io.Writer, live bool) *display {
 	return &display{out: out}
 }
 
+// showListing 画出列举进度的一行。dry-run 不跑进度协程，用它在列举期间提示。
+func (d *display) showListing(line string) {
+	if !d.live {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.draw(line)
+}
+
+// hideListing 擦掉 showListing 画出的那一行。
+func (d *display) hideListing() {
+	if !d.live {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.erase()
+}
+
 // show 写出一个文件的复制结果。终端里这一行留在屏幕上，进度区擦掉后画到它下面。
 func (d *display) show(st fileStatus) {
 	d.mu.Lock()
@@ -136,10 +156,12 @@ func (d *display) erase() {
 }
 
 // reportProgress 展示进度，直到 stop 关闭，返回时关闭 finished。
-// 终端里每 500ms 刷新底部的进度区：一行总量，加上每个正在复制的文件；
+// 列举目标期间，终端里的进度区只有一行“正在比对目标”，输出不是终端时不显示；
+// 列举没有完成就结束时也不留结算行，因为什么都没有传。
+// 上传期间终端里每 500ms 刷新底部的进度区：一行总量，加上每个正在复制的文件；
 // 结束时把它换成一行结算。输出不是终端时不刷新，只写结束时的结算行，
 // 逐个文件的行由 show 直接写出。
-func reportProgress(stop <-chan struct{}, finished chan<- struct{}, d *display, total *atomic.Int64, c *counter, start time.Time) {
+func reportProgress(stop <-chan struct{}, finished chan<- struct{}, d *display, total *atomic.Int64, c *counter, ls *listing, start time.Time) {
 	defer close(finished)
 	status := func(label string) string {
 		st := c.snapshot()
@@ -151,12 +173,18 @@ func reportProgress(stop <-chan struct{}, finished chan<- struct{}, d *display, 
 	}
 	if !d.live {
 		<-stop
-		fmt.Fprintln(d.out, status("已传输:"))
+		if !ls.active.Load() {
+			fmt.Fprintln(d.out, status("已传输:"))
+		}
 		return
 	}
 
 	d.mu.Lock()
 	d.redraw = func() {
+		if ls.active.Load() {
+			d.draw(ls.line())
+			return
+		}
 		lines := []string{status("传输中:")}
 		for _, a := range c.activeList() {
 			lines = append(lines, fmt.Sprintf("  正在复制 %s（%s，已用 %s）", a.rel, HumanBytes(a.size), formatDuration(time.Since(a.at))))
@@ -173,7 +201,11 @@ func reportProgress(stop <-chan struct{}, finished chan<- struct{}, d *display, 
 		case <-stop:
 			d.mu.Lock()
 			d.redraw = nil
-			d.draw(status("已传输:"))
+			if ls.active.Load() {
+				d.erase()
+			} else {
+				d.draw(status("已传输:"))
+			}
 			d.mu.Unlock()
 			return
 		case <-ticker.C:

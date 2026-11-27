@@ -12,14 +12,14 @@ import (
 	"time"
 
 	"cdsync/internal/baidu"
-	"cdsync/internal/manifest"
 )
 
 // fakeBaidu 模拟开放平台的 OAuth 端点和 cdsync 用到的网盘接口。
 type fakeBaidu struct {
 	mu       sync.Mutex
 	polls    int
-	uploaded map[string]bool
+	uploaded map[string]remoteFile // 目标路径 → 文件
+	listFail string                // 设成某个目录后，列举它一律失败
 }
 
 func (f *fakeBaidu) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -44,6 +44,8 @@ func (f *fakeBaidu) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json(`{"errno":0,"total":1099511627776,"used":1073741824}`)
 	case r.URL.Path == "/api/quota":
 		json(`{"errno":0,"total":1099511627776,"used":1073741824}`)
+	case q.Get("method") == "list" && q.Get("dir") == f.listFail:
+		json(`{"errno":-6,"errmsg":"access denied"}`)
 	case q.Get("method") == "list":
 		json(f.listing(q.Get("dir")))
 	case r.URL.Path == "/rest/2.0/xpan/file" && r.Form.Get("isdir") == "1":
@@ -58,7 +60,7 @@ func (f *fakeBaidu) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			json(`{"errno":-6,"errmsg":"access denied"}`)
 			return
 		}
-		f.uploaded[p] = true
+		f.uploaded[p] = remoteFile{size: r.Form.Get("size"), mtime: r.Form.Get("local_mtime")}
 		json(`{"errno":0,"return_type":2}`) // 秒传成功
 	default:
 		http.Error(w, "unexpected "+r.URL.String(), http.StatusNotFound)
@@ -86,7 +88,7 @@ type e2e struct {
 
 func newE2E(t *testing.T, files map[string]string) *e2e {
 	t.Helper()
-	srv := &fakeBaidu{uploaded: map[string]bool{}}
+	srv := &fakeBaidu{uploaded: map[string]remoteFile{}}
 	server := httptest.NewServer(srv)
 	t.Cleanup(server.Close)
 	t.Cleanup(baidu.SetTestEndpoints(server.URL, server.URL))
@@ -144,27 +146,64 @@ func TestEndToEnd(t *testing.T) {
 	t.Run("dry-run", func(t *testing.T) {
 		code, out := e.copy("--dry-run")
 		e.assert(code, out, exitOK, "DRY-RUN: 将上传 a.txt", "DRY-RUN: 将上传 sub/b.txt", "将上传 2 个", "未变化 0 个")
-		// 加锁会建 manifests 目录；结束后锁文件被删掉，也不该留下清单。
-		entries, err := os.ReadDir(filepath.Join(os.Getenv("CDSYNC_CONFIG_DIR"), "manifests"))
+		// 配置目录里只该有令牌，不再有清单和锁。
+		entries, err := os.ReadDir(os.Getenv("CDSYNC_CONFIG_DIR"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(entries) != 0 {
-			t.Errorf("dry-run 之后 manifests 目录应该是空的，发现了 %v", entries)
+		if len(entries) != 1 || entries[0].Name() != "token.json" {
+			t.Errorf("dry-run 之后配置目录里只该有 token.json，发现了 %v", entries)
 		}
 	})
 
 	t.Run("copy", func(t *testing.T) {
 		code, out := e.copy()
 		e.assert(code, out, exitOK, "上传 2 个 (10 B)", "未变化 0 个", "失败 0 个")
-		if len(e.srv.uploaded) != 2 || !e.srv.uploaded["/apps/cdsync/sub/b.txt"] {
+		if len(e.srv.uploaded) != 2 {
 			t.Errorf("网盘上的文件: %v", e.srv.uploaded)
+		}
+		// 上传时带上本地修改时间（秒），之后的比对靠它。
+		if b := e.srv.uploaded["/apps/cdsync/sub/b.txt"]; b.size != "5" || b.mtime != "1700000000" {
+			t.Errorf("sub/b.txt 上传时的样子: %+v", b)
 		}
 	})
 
 	t.Run("second copy skips unchanged", func(t *testing.T) {
 		code, out := e.copy()
 		e.assert(code, out, exitOK, "上传 0 个", "未变化 2 个")
+	})
+
+	t.Run("file removed on target is uploaded again", func(t *testing.T) {
+		delete(e.srv.uploaded, "/apps/cdsync/a.txt")
+		code, out := e.copy()
+		e.assert(code, out, exitOK, "上传 1 个", "未变化 1 个")
+		if _, ok := e.srv.uploaded["/apps/cdsync/a.txt"]; !ok {
+			t.Error("a.txt 应该被重新上传")
+		}
+	})
+
+	t.Run("listing failure gives exit 2 and uploads nothing", func(t *testing.T) {
+		write(t, filepath.Join(e.src, "new.txt"), "n", time.Unix(1_700_000_000, 0))
+		e.srv.listFail = "/apps/cdsync"
+		defer func() { e.srv.listFail = "" }()
+		code, out := e.copy()
+		e.assert(code, out, exitCannotStart, "无法比对目标", "/apps/cdsync")
+		if strings.Contains(out, "复制完成") {
+			t.Errorf("没有开始复制，不该打印结算: %s", out)
+		}
+		if _, ok := e.srv.uploaded["/apps/cdsync/new.txt"]; ok {
+			t.Error("列举失败时不应该上传任何文件")
+		}
+	})
+
+	t.Run("dry-run listing failure also gives exit 2", func(t *testing.T) {
+		e.srv.listFail = "/apps/cdsync"
+		defer func() { e.srv.listFail = "" }()
+		code, out := e.copy("--dry-run")
+		e.assert(code, out, exitCannotStart, "无法比对目标")
+		if strings.Contains(out, "DRY-RUN: 将上传") {
+			t.Errorf("列举失败时不该列出要传的文件: %s", out)
+		}
 	})
 
 	t.Run("ls", func(t *testing.T) {
@@ -191,18 +230,6 @@ func TestEndToEnd(t *testing.T) {
 		write(t, filepath.Join(e.src, "fail.txt"), "x", time.Unix(1_700_000_000, 0))
 		code, out := e.copy()
 		e.assert(code, out, exitFailed, "以下 1 个文件复制失败", "fail.txt:", "失败 1 个")
-	})
-
-	t.Run("second process on same binding is refused", func(t *testing.T) {
-		os.Remove(filepath.Join(e.src, "fail.txt"))
-		key := manifest.Key("42", e2eSrc(t, e.src), "bd:")
-		release, err := manifest.AcquireLock(filepath.Join(os.Getenv("CDSYNC_CONFIG_DIR"), "manifests", key+".lock"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer release()
-		code, out := e.copy()
-		e.assert(code, out, exitCannotStart, "另一个 cdsync")
 	})
 
 	t.Run("logout", func(t *testing.T) {

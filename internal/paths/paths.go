@@ -26,12 +26,3 @@ func TokenFile() (string, error) {
 	}
 	return filepath.Join(dir, "token.json"), nil
 }
-
-// ManifestDir 返回存放清单的目录。
-func ManifestDir() (string, error) {
-	dir, err := ConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "manifests"), nil
-}

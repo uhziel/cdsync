@@ -11,8 +11,6 @@ import (
 
 	"cdsync/internal/baidu"
 	"cdsync/internal/copier"
-	"cdsync/internal/manifest"
-	"cdsync/internal/paths"
 )
 
 const (
@@ -59,28 +57,9 @@ func copyCmd(ctx context.Context, args []string, stderr io.Writer) int {
 	if err != nil {
 		return cannotStart(stderr, err)
 	}
-	dir, err := paths.ManifestDir()
-	if err != nil {
-		return cannotStart(stderr, err)
-	}
-	key := manifest.Key(sess.Token.AccountID, src, dest.String())
-	release, err := manifest.AcquireLock(filepath.Join(dir, key+".lock"))
-	switch {
-	case errors.Is(err, manifest.ErrLocked):
-		return cannotStart(stderr, fmt.Errorf("%s 和 %s 已有另一个 cdsync 在运行", src, dest))
-	case err != nil:
-		return cannotStart(stderr, err)
-	}
-	defer release()
-
-	manifestPath := filepath.Join(dir, key+".json")
-	m, err := manifest.Load(manifestPath, src, dest.String(), sess.Token.AccountID)
-	if err != nil {
-		return cannotStart(stderr, err)
-	}
 
 	dryRun := fl.bools["dry-run"]
-	st, err := copier.Run(ctx, baidu.NewBackend(sess), m, src, dest.Path(), copier.Options{
+	st, err := copier.Run(ctx, baidu.NewBackend(sess), src, dest.Path(), copier.Options{
 		Transfers: transfers,
 		DryRun:    dryRun,
 		Filter:    filter,
@@ -100,13 +79,17 @@ func copyCmd(ctx context.Context, args []string, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "  ……另有 %d 个\n", n-shown)
 		}
 	}
-	printSummary(stderr, st, dryRun)
 
 	switch {
 	case ctx.Err() != nil:
 		fmt.Fprintln(stderr, "cdsync: 已被中断")
 		return exitInterrupted
-	case err != nil, st.Failed+st.Skipped > 0:
+	case errors.Is(err, copier.ErrListFailed):
+		// 没有开始复制，也就没有结算可打。
+		return exitCannotStart
+	}
+	printSummary(stderr, st, dryRun)
+	if err != nil || st.Failed+st.Skipped > 0 {
 		return exitFailed
 	}
 	return exitOK
@@ -120,7 +103,7 @@ func resolveSource(arg string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// 源按解析符号链接后的绝对路径识别，同一个目录的不同写法落到同一份清单。
+	// 源按解析符号链接后的绝对路径使用。
 	src, err := filepath.Abs(resolved)
 	if err != nil {
 		return "", err

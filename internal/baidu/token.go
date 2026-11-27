@@ -17,7 +17,7 @@ type Token struct {
 	AccessToken  string    `json:"access_token"`
 	RefreshToken string    `json:"refresh_token"`
 	ExpiresAt    time.Time `json:"expires_at"`
-	AccountID    string    `json:"account_id"` // 网盘用户 ID，清单按它隔离
+	AccountID    string    `json:"account_id"` // 网盘用户 ID
 }
 
 // LoadToken 读取令牌文件；文件不存在时返回包装了 ErrNotLoggedIn 的错误。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -13,16 +14,20 @@ import (
 	"time"
 
 	"cdsync/internal/backend"
-	"cdsync/internal/manifest"
 )
 
-// fakeBackend 记录调用，并按远端路径依次返回预设的错误。
+// fakeBackend 模拟网盘：remote 是目标上现有的文件，上传成功后记进去。
+// 它记录调用，并按目标目录（列举）或远端路径（上传）依次返回预设的错误。
 type fakeBackend struct {
-	mu      sync.Mutex
-	errs    map[string][]error
-	hook    func(localPath string) // 上传时执行的回调，用来模拟文件被修改等情形
-	uploads []string
-	mkdirs  []string
+	mu       sync.Mutex
+	remote   map[string]map[string]backend.File // 目标目录 → 其中的文件
+	listErrs map[string][]error
+	errs     map[string][]error
+	hook     func(localPath string) // 上传时执行的回调，用来模拟文件被修改等情形
+	listHook func(dir string)       // 列举时执行的回调
+	uploads  []string
+	mkdirs   []string
+	lists    []string
 }
 
 func (f *fakeBackend) MkdirAll(_ context.Context, dir string) error {
@@ -32,13 +37,38 @@ func (f *fakeBackend) MkdirAll(_ context.Context, dir string) error {
 	return nil
 }
 
-func (f *fakeBackend) Upload(_ context.Context, _, remote string) error {
+func (f *fakeBackend) List(ctx context.Context, dir string) (map[string]backend.File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lists = append(f.lists, dir)
+	if f.listHook != nil {
+		f.listHook(dir)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if q := f.listErrs[dir]; len(q) > 0 {
+		f.listErrs[dir] = q[1:]
+		return nil, q[0]
+	}
+	return f.remote[dir], nil
+}
+
+func (f *fakeBackend) Upload(_ context.Context, localPath, remote string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.uploads = append(f.uploads, remote)
-	err := error(nil)
+	var err error
 	if q := f.errs[remote]; len(q) > 0 {
 		err, f.errs[remote] = q[0], q[1:]
+	}
+	if err == nil {
+		// 网盘记下的是上传开始时文件的样子。
+		if info, statErr := os.Stat(localPath); statErr != nil {
+			err = statErr
+		} else {
+			f.put(remote, backend.File{Size: info.Size(), ModTime: info.ModTime().Unix()})
+		}
 	}
 	if f.hook != nil {
 		f.hook(remote)
@@ -46,13 +76,42 @@ func (f *fakeBackend) Upload(_ context.Context, _, remote string) error {
 	return err
 }
 
+func (f *fakeBackend) put(remote string, file backend.File) {
+	dir, base := path.Split(remote)
+	dir = strings.TrimSuffix(dir, "/")
+	if f.remote[dir] == nil {
+		f.remote[dir] = map[string]backend.File{}
+	}
+	f.remote[dir][base] = file
+}
+
+func (f *fakeBackend) get(remote string) (backend.File, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir, base := path.Split(remote)
+	file, ok := f.remote[strings.TrimSuffix(dir, "/")][base]
+	return file, ok
+}
+
+func (f *fakeBackend) remove(remote string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir, base := path.Split(remote)
+	delete(f.remote[strings.TrimSuffix(dir, "/")], base)
+}
+
+func (f *fakeBackend) set(remote string, file backend.File) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.put(remote, file)
+}
+
 const remoteBase = "/apps/cdsync"
 
-// fixture 建一个源目录和一份对应的清单。
+// fixture 建一个源目录和一个对应的目标。
 type fixture struct {
-	src      string
-	be       *fakeBackend
-	manifest string
+	src string
+	be  *fakeBackend
 }
 
 func newFixture(t *testing.T, files map[string]string) *fixture {
@@ -66,7 +125,14 @@ func newFixture(t *testing.T, files map[string]string) *fixture {
 	for i, name := range names {
 		write(t, filepath.Join(src, filepath.FromSlash(name)), files[name], time.Unix(int64(1_700_000_000+i), 0))
 	}
-	return &fixture{src: src, be: &fakeBackend{errs: map[string][]error{}}, manifest: filepath.Join(t.TempDir(), "m.json")}
+	be := &fakeBackend{remote: map[string]map[string]backend.File{}, listErrs: map[string][]error{}, errs: map[string][]error{}}
+	for name := range files {
+		dir := path.Join(remoteBase, path.Dir(name))
+		if be.remote[dir] == nil {
+			be.remote[dir] = map[string]backend.File{}
+		}
+	}
+	return &fixture{src: src, be: be}
 }
 
 func write(t *testing.T, path, content string, mtime time.Time) {
@@ -82,16 +148,7 @@ func write(t *testing.T, path, content string, mtime time.Time) {
 	}
 }
 
-func (fx *fixture) load(t *testing.T) *manifest.Manifest {
-	t.Helper()
-	m, err := manifest.Load(fx.manifest, fx.src, "bd:", "acct")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return m
-}
-
-func (fx *fixture) run(t *testing.T, opt Options) *Stats {
+func (fx *fixture) run(t *testing.T, opt Options) (*Stats, error) {
 	t.Helper()
 	if opt.Out == nil {
 		opt.Out = &strings.Builder{}
@@ -99,16 +156,27 @@ func (fx *fixture) run(t *testing.T, opt Options) *Stats {
 	if opt.Transfers == 0 {
 		opt.Transfers = 3
 	}
-	st, err := Run(context.Background(), fx.be, fx.load(t), fx.src, remoteBase, opt)
+	return Run(t.Context(), fx.be, fx.src, remoteBase, opt)
+}
+
+func (fx *fixture) mustRun(t *testing.T, opt Options) *Stats {
+	t.Helper()
+	st, err := fx.run(t, opt)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	return st
 }
 
+func (fx *fixture) resetCalls() {
+	fx.be.mu.Lock()
+	fx.be.lists, fx.be.uploads, fx.be.mkdirs = nil, nil, nil
+	fx.be.mu.Unlock()
+}
+
 func TestRun_UploadsEverythingThenSkipsUnchanged(t *testing.T) {
 	fx := newFixture(t, map[string]string{"a.txt": "hello", "sub/b.txt": "world"})
-	st := fx.run(t, Options{})
+	st := fx.mustRun(t, Options{})
 	if st.Uploaded != 2 || st.Unchanged != 0 || st.Failed != 0 {
 		t.Fatalf("第一次: %+v", st)
 	}
@@ -119,8 +187,11 @@ func TestRun_UploadsEverythingThenSkipsUnchanged(t *testing.T) {
 	if len(fx.be.mkdirs) != 2 {
 		t.Errorf("每个文件上传前都应确保父目录存在，MkdirAll 调用了 %d 次", len(fx.be.mkdirs))
 	}
+	if got := strings.Join(fx.be.lists, ","); got != "/apps/cdsync,/apps/cdsync/sub" {
+		t.Errorf("列举的目标目录: %s", got)
+	}
 
-	st = fx.run(t, Options{})
+	st = fx.mustRun(t, Options{})
 	if st.Uploaded != 0 || st.Unchanged != 2 || len(fx.be.uploads) != 2 {
 		t.Fatalf("第二次应该全部跳过: %+v", st)
 	}
@@ -128,7 +199,7 @@ func TestRun_UploadsEverythingThenSkipsUnchanged(t *testing.T) {
 
 func TestRun_OnlyChangedSizeOrMtimeTriggersUpload(t *testing.T) {
 	fx := newFixture(t, map[string]string{"a.txt": "hello", "b.txt": "world"})
-	fx.run(t, Options{})
+	fx.mustRun(t, Options{})
 	// 大小相同、修改时间不同
 	write(t, filepath.Join(fx.src, "a.txt"), "howdy", time.Unix(1_800_000_000, 0))
 	// 内容和修改时间都没变，只是重新写入
@@ -136,7 +207,7 @@ func TestRun_OnlyChangedSizeOrMtimeTriggersUpload(t *testing.T) {
 	info, _ := os.Stat(b)
 	write(t, b, "world", info.ModTime())
 
-	st := fx.run(t, Options{})
+	st := fx.mustRun(t, Options{})
 	if st.Uploaded != 1 || st.Unchanged != 1 {
 		t.Fatalf("%+v", st)
 	}
@@ -145,38 +216,61 @@ func TestRun_OnlyChangedSizeOrMtimeTriggersUpload(t *testing.T) {
 	}
 }
 
-func TestRun_PrunesVanishedFiles(t *testing.T) {
-	fx := newFixture(t, map[string]string{"a.txt": "a", "b.txt": "b"})
-	fx.run(t, Options{})
-	os.Remove(filepath.Join(fx.src, "b.txt"))
+func TestRun_SubSecondPartOfMtimeIsIgnored(t *testing.T) {
+	// 网盘上的修改时间只精确到秒，不到一秒的差异不算变化。
+	fx := newFixture(t, map[string]string{"a.txt": "hello"})
+	write(t, filepath.Join(fx.src, "a.txt"), "hello", time.Unix(1_700_000_000, 750_000_000))
+	fx.mustRun(t, Options{})
+	if st := fx.mustRun(t, Options{}); st.Uploaded != 0 || st.Unchanged != 1 {
+		t.Errorf("纳秒部分不该影响判断: %+v", st)
+	}
+}
 
-	fx.run(t, Options{})
-	m := fx.load(t)
-	if _, ok := m.Get("b.txt"); ok {
-		t.Error("源里已删除的文件应该从清单移除")
+func TestRun_FileMissingOrDifferentOnTargetIsUploadedAgain(t *testing.T) {
+	fx := newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "bb"})
+	fx.mustRun(t, Options{})
+
+	// 目标上的文件被手动删了。
+	fx.be.remove("/apps/cdsync/a.txt")
+	if st := fx.mustRun(t, Options{}); st.Uploaded != 1 || st.Unchanged != 1 {
+		t.Errorf("目标上少了的文件应该再传: %+v", st)
 	}
-	if _, ok := m.Get("a.txt"); !ok {
-		t.Error("仍然存在的文件不应该被移除")
+
+	// 目标上的文件被手动换成了别的内容，大小对不上。
+	fx.be.set("/apps/cdsync/sub/b.txt", backend.File{Size: 1, ModTime: 1_700_000_001})
+	if st := fx.mustRun(t, Options{}); st.Uploaded != 1 || st.Unchanged != 1 {
+		t.Errorf("目标上大小不同的文件应该再传: %+v", st)
 	}
-	// 重新出现时算未记录，会被再次上传。
-	write(t, filepath.Join(fx.src, "b.txt"), "b", time.Unix(1_700_000_000, 0))
-	if st := fx.run(t, Options{}); st.Uploaded != 1 {
-		t.Errorf("重新出现的文件应该被上传: %+v", st)
+	if got := fx.be.uploads[len(fx.be.uploads)-1]; got != "/apps/cdsync/sub/b.txt" {
+		t.Errorf("上传的是 %s", got)
+	}
+
+	// 源里的文件删掉又原样放回来：目标上有且一致，就不用再传。
+	os.Remove(filepath.Join(fx.src, "a.txt"))
+	if st := fx.mustRun(t, Options{}); st.Uploaded != 0 {
+		t.Errorf("源里没有的文件不需要做任何事: %+v", st)
+	}
+	write(t, filepath.Join(fx.src, "a.txt"), "a", time.Unix(1_700_000_000, 0))
+	if st := fx.mustRun(t, Options{}); st.Uploaded != 0 || st.Unchanged != 2 {
+		t.Errorf("原样放回来的文件在目标上仍然一致，不该再传: %+v", st)
 	}
 }
 
 func TestRun_FailureIsRecordedAndDoesNotStopOthers(t *testing.T) {
 	fx := newFixture(t, map[string]string{"a.txt": "a", "b.txt": "b"})
 	fx.be.errs["/apps/cdsync/b.txt"] = []error{errors.New("boom")}
-	st := fx.run(t, Options{})
+	st := fx.mustRun(t, Options{})
 	if st.Uploaded != 1 || st.Failed != 1 {
 		t.Fatalf("%+v", st)
 	}
 	if len(st.Failures) != 1 || st.Failures[0] != "b.txt: boom" {
 		t.Errorf("失败清单 = %v", st.Failures)
 	}
-	if _, ok := fx.load(t).Get("b.txt"); ok {
-		t.Error("失败的文件不应该写进清单")
+	if _, ok := fx.be.get("/apps/cdsync/b.txt"); ok {
+		t.Error("失败的文件不会出现在目标上")
+	}
+	if st := fx.mustRun(t, Options{}); st.Uploaded != 1 {
+		t.Errorf("失败的文件下次应该再试: %+v", st)
 	}
 }
 
@@ -186,7 +280,7 @@ func TestRun_OverSizeIsSkipped(t *testing.T) {
 		&backend.Error{Kind: backend.KindOverSize, Err: errors.New("超过百度账号的单文件上限")},
 	}
 	var out strings.Builder
-	st := fx.run(t, Options{Out: &out})
+	st := fx.mustRun(t, Options{Out: &out})
 	if st.Skipped != 1 || st.Failed != 0 || st.Uploaded != 0 {
 		t.Fatalf("%+v", st)
 	}
@@ -206,66 +300,140 @@ func TestRun_RateLimitPausesThenRetries(t *testing.T) {
 
 	fx := newFixture(t, map[string]string{"a.txt": "a"})
 	fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited(), rateLimited()}
-	if st := fx.run(t, Options{Transfers: 1}); st.Uploaded != 1 || len(fx.be.uploads) != 3 {
+	if st := fx.mustRun(t, Options{Transfers: 1}); st.Uploaded != 1 || len(fx.be.uploads) != 3 {
 		t.Fatalf("限流两次后应该第 3 次成功: %+v, 上传 %d 次", st, len(fx.be.uploads))
 	}
 
 	fx = newFixture(t, map[string]string{"a.txt": "a"})
 	fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited()}
-	st := fx.run(t, Options{Transfers: 1})
+	st := fx.mustRun(t, Options{Transfers: 1})
 	if st.Failed != 1 || len(fx.be.uploads) != 6 {
 		t.Fatalf("最多重试 5 次: %+v, 上传 %d 次", st, len(fx.be.uploads))
 	}
 }
 
-func TestRun_FileModifiedDuringUploadFails(t *testing.T) {
+func TestRun_ListRateLimitPausesThenRetries(t *testing.T) {
+	old := rateLimitBackoff
+	rateLimitBackoff = time.Millisecond
+	t.Cleanup(func() { rateLimitBackoff = old })
+
+	fx := newFixture(t, map[string]string{"a.txt": "a"})
+	fx.be.listErrs["/apps/cdsync"] = []error{rateLimited(), rateLimited()}
+	if st := fx.mustRun(t, Options{}); st.Uploaded != 1 {
+		t.Errorf("列举被限流两次后应该第 3 次成功: %+v", st)
+	}
+	if n := len(fx.be.lists); n != 3 {
+		t.Errorf("列举请求了 %d 次, want 3", n)
+	}
+}
+
+func TestRun_ListFailureAbortsBeforeAnyUpload(t *testing.T) {
+	old := rateLimitBackoff
+	rateLimitBackoff = time.Millisecond
+	t.Cleanup(func() { rateLimitBackoff = old })
+
+	// sub 列举时一直被限流：重试 5 次后放弃。
+	fx := newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "b"})
+	fx.be.listErrs["/apps/cdsync/sub"] = []error{rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited()}
+	st, err := fx.run(t, Options{})
+	assertListAborted(t, fx, st, err, "/apps/cdsync/sub")
+	if n := len(fx.be.lists); n != 1+6 {
+		t.Errorf("列举请求了 %d 次, want %d", n, 1+6)
+	}
+
+	// 其他错误不重试，同样整次作废。
+	fx = newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "b"})
+	fx.be.listErrs[remoteBase] = []error{errors.New("boom")}
+	st, err = fx.run(t, Options{})
+	assertListAborted(t, fx, st, err, remoteBase)
+}
+
+// assertListAborted 检查列举失败时整次作废：不传任何文件，返回 ErrListFailed，并指出是哪个目录。
+func assertListAborted(t *testing.T, fx *fixture, st *Stats, err error, dir string) {
+	t.Helper()
+	if !errors.Is(err, ErrListFailed) {
+		t.Fatalf("应该返回 ErrListFailed，得到 %v", err)
+	}
+	if !strings.Contains(err.Error(), dir) {
+		t.Errorf("错误里应该指出失败的目录 %s: %v", dir, err)
+	}
+	if len(fx.be.uploads) != 0 || len(fx.be.mkdirs) != 0 {
+		t.Errorf("列举失败时不应该上传任何文件: %v %v", fx.be.uploads, fx.be.mkdirs)
+	}
+	if st == nil || st.Uploaded != 0 {
+		t.Errorf("结算: %+v", st)
+	}
+}
+
+func TestRun_FileModifiedDuringUploadIsUploadedAgainNextTime(t *testing.T) {
 	fx := newFixture(t, map[string]string{"a.txt": "v1"})
 	fx.be.hook = func(string) {
 		write(t, filepath.Join(fx.src, "a.txt"), "v2", time.Unix(1_900_000_000, 0))
 	}
-	st := fx.run(t, Options{Transfers: 1})
-	if st.Failed != 1 || st.Uploaded != 0 {
-		t.Fatalf("%+v", st)
+	if st := fx.mustRun(t, Options{Transfers: 1}); st.Uploaded != 1 || st.Failed != 0 {
+		t.Fatalf("上传本身是成功的: %+v", st)
 	}
-	if _, ok := fx.load(t).Get("a.txt"); ok {
-		t.Error("复制期间被修改的文件不应该写进清单")
+	// 目标上记的是上传前的修改时间，和源对不上，下次会重传。
+	if st := fx.mustRun(t, Options{}); st.Uploaded != 1 || st.Unchanged != 0 {
+		t.Errorf("复制期间被修改的文件下次应该重传: %+v", st)
 	}
 }
 
 func TestRun_DryRunChangesNothing(t *testing.T) {
 	fx := newFixture(t, map[string]string{"a.txt": "a"})
 	var out strings.Builder
-	st := fx.run(t, Options{DryRun: true, Out: &out})
+	// dry-run 也先比对目标，只是不真的上传。
+	st, err := fx.run(t, Options{DryRun: true, Out: &out})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if st.Planned != 1 || st.Uploaded != 0 || len(fx.be.uploads) != 0 {
 		t.Fatalf("%+v", st)
 	}
-	if !strings.Contains(out.String(), "DRY-RUN: 将上传 a.txt") {
+	if !strings.Contains(out.String(), "DRY-RUN: 将上传 a.txt") || strings.Contains(out.String(), "正在比对") {
 		t.Errorf("dry-run 输出 = %q", out.String())
 	}
-	if _, err := os.Stat(fx.manifest); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("dry-run 不应该写清单，stat 得到 %v", err)
+
+	fx.mustRun(t, Options{})
+	st, err = fx.run(t, Options{DryRun: true, Out: &out})
+	if err != nil || st.Planned != 0 || st.Unchanged != 1 {
+		t.Errorf("目标上已有的文件不该出现在 dry-run 里: %+v, %v", st, err)
 	}
 }
 
 func TestRun_InterruptedKeepsCompletedProgress(t *testing.T) {
 	fx := newFixture(t, map[string]string{"a.txt": "a", "b.txt": "b", "c.txt": "c"})
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	fx.be.hook = func(string) { cancel() }
 
-	st, err := Run(ctx, fx.be, fx.load(t), fx.src, remoteBase, Options{Transfers: 1, Out: &strings.Builder{}})
-	if err != nil {
+	st, err := Run(ctx, fx.be, fx.src, remoteBase, Options{Transfers: 1, Out: &strings.Builder{}})
+	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	if st.Uploaded != 1 || st.Failed != 0 {
 		t.Fatalf("中断后不该再开始新的上传: %+v", st)
 	}
-	m := fx.load(t)
-	if _, ok := m.Get("a.txt"); !ok {
-		t.Error("中断前已成功的文件应该留在清单里")
+	if len(fx.be.uploads) != 1 {
+		t.Errorf("中断后不该再开始新的上传，上传了 %v", fx.be.uploads)
 	}
-	if _, ok := m.Get("b.txt"); ok {
-		t.Error("没上传的文件不应该出现在清单里")
+	if _, ok := fx.be.get("/apps/cdsync/a.txt"); !ok {
+		t.Error("中断前已成功的文件应该在目标上")
+	}
+}
+
+func TestRun_InterruptedListingUploadsNothing(t *testing.T) {
+	fx := newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "b", "sub/c.txt": "c"})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	fx.be.listHook = func(string) { cancel() }
+
+	st, err := Run(ctx, fx.be, fx.src, remoteBase, Options{Transfers: 1, Out: &strings.Builder{}})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrListFailed) || st.Uploaded != 0 || len(fx.be.uploads) != 0 {
+		t.Errorf("列举被中断: err=%v, %+v, 上传 %v", err, st, fx.be.uploads)
+	}
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase {
+		t.Errorf("中断后不该继续列举: %s", got)
 	}
 }
 
@@ -282,7 +450,7 @@ func TestRun_FiltersAndSkipsSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st := fx.run(t, Options{Filter: filter})
+	st := fx.mustRun(t, Options{Filter: filter})
 	// 符号链接、cache 目录（整棵算一个）、photo.jpg、notes.md
 	if st.Uploaded != 1 || st.Filtered != 4 {
 		t.Fatalf("%+v", st)
@@ -290,24 +458,40 @@ func TestRun_FiltersAndSkipsSymlinks(t *testing.T) {
 	if got := fx.be.uploads[0]; got != "/apps/cdsync/a.txt" {
 		t.Errorf("上传的是 %s", got)
 	}
+	// 被过滤的目录、没有文件要传的目录都不去列举。
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase {
+		t.Errorf("列举的目标目录: %s", got)
+	}
 }
 
-func TestRun_DoesNotPruneWhenScanIsIncomplete(t *testing.T) {
+func TestRun_EmptyDirectoriesAreNotListed(t *testing.T) {
+	fx := newFixture(t, map[string]string{"a.txt": "a"})
+	if err := os.MkdirAll(filepath.Join(fx.src, "empty", "deeper"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fx.mustRun(t, Options{})
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase {
+		t.Errorf("列举的目标目录: %s", got)
+	}
+}
+
+func TestRun_UnreadableDirectoryIsAFailureAndIsNotListed(t *testing.T) {
 	fx := newFixture(t, map[string]string{"a.txt": "a", "locked/b.txt": "b"})
-	fx.run(t, Options{})
-	// 让 locked 目录读不了；b.txt 没被扫到，不能据此判定它已不存在。
+	fx.mustRun(t, Options{})
+	// 让 locked 目录读不了：算一个失败，b.txt 无从比对，也不用去问网盘。
 	os.Chmod(filepath.Join(fx.src, "locked"), 0o000)
 	t.Cleanup(func() { os.Chmod(filepath.Join(fx.src, "locked"), 0o700) })
 	if os.Geteuid() == 0 {
 		t.Skip("root 可以读取任何目录")
 	}
 
-	st := fx.run(t, Options{})
-	if st.Failed == 0 {
+	fx.resetCalls()
+	st := fx.mustRun(t, Options{})
+	if st.Failed == 0 || st.Uploaded != 0 {
 		t.Fatalf("读不了的目录应该算作失败: %+v", st)
 	}
-	if _, ok := fx.load(t).Get("locked/b.txt"); !ok {
-		t.Error("扫描不完整时不应该清理清单")
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase {
+		t.Errorf("列举的目标目录: %s", got)
 	}
 }
 
@@ -341,13 +525,42 @@ func TestReportProgress_AlwaysPrintsFinalLine(t *testing.T) {
 		s.Uploaded = 1
 	})
 	stop, finished := make(chan struct{}), make(chan struct{})
-	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, time.Now())
+	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, &listing{}, time.Now())
 	close(stop)
 	<-finished
 	got := out.String()
 	// 运行再快、一次 tick 都没等到，也要有结算行，并且把之前的进度行擦掉。
 	if !strings.HasPrefix(got, "传输中: 10 B / 10 B") || !strings.Contains(got, "\x1b[1A\r\x1b[J已传输: 10 B / 10 B，已上传 1 个，失败 0，跳过 0，用时 0.0 秒，速度 ") || !strings.HasSuffix(got, "\n") {
 		t.Errorf("进度输出 = %q", got)
+	}
+}
+
+func TestReportProgress_ListingLine(t *testing.T) {
+	var out strings.Builder
+	var total atomic.Int64
+	ls := &listing{}
+	ls.active.Store(true)
+	ls.total.Store(3)
+	ls.done.Store(1)
+	c := &counter{}
+
+	// 终端里只有一行“正在比对目标”；列举没完成就结束，不留结算行。
+	stop, finished := make(chan struct{}), make(chan struct{})
+	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, ls, time.Now())
+	close(stop)
+	<-finished
+	if got := out.String(); got != "正在比对目标: 已列 1 / 共 3 个目录\n\x1b[1A\r\x1b[J" {
+		t.Errorf("终端输出 = %q", got)
+	}
+
+	// 不是终端：什么都不显示。
+	out.Reset()
+	stop, finished = make(chan struct{}), make(chan struct{})
+	go reportProgress(stop, finished, &display{out: &out}, &total, c, ls, time.Now())
+	close(stop)
+	<-finished
+	if got := out.String(); got != "" {
+		t.Errorf("非终端输出 = %q", got)
 	}
 }
 
@@ -375,7 +588,7 @@ func TestReportProgress_UpdatesWhileRunning(t *testing.T) {
 	total.Store(20)
 	c := &counter{}
 	stop, finished := make(chan struct{}), make(chan struct{})
-	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, time.Now())
+	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, &listing{}, time.Now())
 	defer func() {
 		close(stop)
 		<-finished
@@ -429,8 +642,8 @@ func TestFileLine_FailureAndSkip(t *testing.T) {
 func TestRun_ProgressWithoutFlag(t *testing.T) {
 	fx := newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "b"})
 	var out strings.Builder
-	// Out 不是终端：每个文件一行，最后留一行结算，没有就地刷新的进度行。
-	fx.run(t, Options{Out: &out})
+	// Out 不是终端：每个文件一行，最后留一行结算，没有就地刷新的进度行，也没有列举目标的行。
+	fx.mustRun(t, Options{Out: &out})
 	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
 	if len(lines) != 3 || !strings.HasPrefix(lines[0], "a.txt  1 B  用时 ") || !strings.HasPrefix(lines[1], "sub/b.txt  1 B  用时 ") ||
 		!strings.HasPrefix(lines[2], "已传输: 2 B / 2 B，已上传 2 个，失败 0，跳过 0") {
@@ -439,7 +652,7 @@ func TestRun_ProgressWithoutFlag(t *testing.T) {
 
 	// dry-run 逐个打印文件名，不夹进度行。
 	out.Reset()
-	fx.run(t, Options{DryRun: true, Out: &out})
+	fx.mustRun(t, Options{DryRun: true, Out: &out})
 	if strings.Contains(out.String(), "传输") {
 		t.Errorf("dry-run 不应该有进度行: %q", out.String())
 	}

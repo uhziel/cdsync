@@ -6,12 +6,21 @@ import (
 	"errors"
 )
 
+// File 是目标上的一个文件。
+type File struct {
+	Size    int64 // 字节数
+	ModTime int64 // 修改时间，Unix 秒
+}
+
 // Backend 是复制引擎需要的全部网盘操作。
 type Backend interface {
 	// MkdirAll 创建 remoteDir 及其尚不存在的各级子目录。
 	MkdirAll(ctx context.Context, remoteDir string) error
 	// Upload 把本地文件上传到 remotePath，覆盖同名文件。
 	Upload(ctx context.Context, localPath, remotePath string) error
+	// List 返回 remoteDir 下一层的文件，按文件名索引，不含子目录。
+	// remoteDir 不存在时返回空的结果，不返回错误。
+	List(ctx context.Context, remoteDir string) (map[string]File, error)
 }
 
 // Kind 是后端错误的分类，决定引擎如何处置失败的文件。

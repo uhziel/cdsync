@@ -3,7 +3,6 @@ package baidu
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 
@@ -34,14 +33,13 @@ func NewBackend(s *Session) *Backend {
 	return &Backend{scene: s.Scene, dirs: map[string]bool{}}
 }
 
+// MkdirAll 逐级创建 remoteDir。remoteDir 必须在 AppDir 之下，由调用方保证：
+// bd: 目标经 ParseRemote 规范化，只能是应用目录下的子路径。
 func (b *Backend) MkdirAll(ctx context.Context, remoteDir string) error {
-	if remoteDir != AppDir && !strings.HasPrefix(remoteDir, AppDir+"/") {
-		return fmt.Errorf("目录 %s 不在应用目录 %s 之下", remoteDir, AppDir)
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	dir := AppDir
-	for _, seg := range strings.Split(strings.TrimPrefix(remoteDir, AppDir), "/") {
+	for seg := range strings.SplitSeq(strings.TrimPrefix(remoteDir, AppDir), "/") {
 		if seg == "" {
 			continue
 		}
@@ -74,6 +72,55 @@ func (b *Backend) ensureDir(ctx context.Context, dir string) error {
 		return classify(err)
 	}
 	return nil
+}
+
+// listPageSize 是列举目录时每页请求的条数，也是开放平台建议的上限。
+const listPageSize = 1000
+
+// List 列出 dir 下一层的文件。dir 不存在时返回空的结果，不算错误。
+// 列举成功的目录同时被记为已存在，之后的 MkdirAll 不再探测它。
+func (b *Backend) List(ctx context.Context, dir string) (map[string]backend.File, error) {
+	files := map[string]backend.File{}
+	for start := 0; ; start += listPageSize {
+		entries, err := b.listPage(ctx, dir, start)
+		if err != nil {
+			// 只有第一页的 -9 才说明目录不存在；翻页途中目录不见了，
+			// 前面几页的结果不完整，不能当成列完了。
+			if start == 0 && api.IsErrno(err, api.ErrnoPathNotExist) {
+				return files, nil
+			}
+			return nil, classify(err)
+		}
+		for _, e := range entries {
+			if e.Isdir == 0 {
+				files[e.ServerFilename] = backend.File{Size: e.Size, ModTime: e.LocalMtime}
+			}
+		}
+		if len(entries) < listPageSize {
+			break
+		}
+	}
+	b.mu.Lock()
+	// 目录存在，它在应用目录下的各级上级目录自然也存在。
+	d := AppDir
+	b.dirs[d] = true
+	for seg := range strings.SplitSeq(strings.TrimPrefix(dir, AppDir), "/") {
+		if seg == "" {
+			continue
+		}
+		d += "/" + seg
+		b.dirs[d] = true
+	}
+	b.mu.Unlock()
+	return files, nil
+}
+
+func (b *Backend) listPage(ctx context.Context, dir string, start int) ([]*api.ListFileInfo, error) {
+	resp, err := b.scene.Client().File.List(ctx, &api.ListParams{Dir: dir, Start: new(start), Limit: new(listPageSize)})
+	if err != nil {
+		return nil, err
+	}
+	return resp.List, nil
 }
 
 func (b *Backend) Upload(ctx context.Context, localPath, remotePath string) error {
