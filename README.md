@@ -56,7 +56,7 @@ cdsync logout
 
 ### 过滤规则
 
-`--include` 和 `--exclude` 的规则与 [rclone](https://rclone.org/filtering/) 相同。每个选项带一条规则，可以重复：
+`--include` 和 `--exclude` 的规则交给 [rclone](https://rclone.org/filtering/) 的过滤器解析，语法与 rclone 相同。每个选项带一条规则，可以重复：
 
 ```bash
 cdsync copy ~/Photos bd: --include "*.jpg" --include "*.png" --include "*.heic" --exclude "*.tmp"
@@ -64,8 +64,9 @@ cdsync copy ~/Photos bd: --include "*.jpg" --include "*.png" --include "*.heic" 
 
 - **语法是 glob，区分大小写**：`*` 匹配不含 `/` 的任意字符，`**` 匹配含 `/` 的任意字符，`?` 匹配单个字符，`[a-z]` 是字符类，`{jpg,png}` 是备选项，`\` 用来转义。
 - **以 `/` 开头的规则只匹配源目录的顶层**。不以 `/` 开头的规则匹配路径末尾的完整一段：`file.jpg` 匹配 `file.jpg` 和 `dir/file.jpg`，不匹配 `afile.jpg`。
-- **以 `/` 结尾的规则是目录规则**，只决定要不要进入这个目录，目录里的文件仍要匹配文件规则。要包含整个目录，写 `dir/**`。
+- **以 `/` 结尾的规则是目录规则**。排除 `dir/` 等同于排除 `dir/**`，整个目录都不进。包含 `dir/` 只决定进入这个目录本身，子目录和文件仍要靠别的规则；要包含整个目录，写 `dir/**`。
 - **先检查全部 `--include`，再检查全部 `--exclude`**，第一条匹配的规则生效。给了 `--include` 时，没被任何规则匹配到的文件都被排除。
+- **排除的目录规则先于 `--include` 生效**：`--include "*.jpg" --exclude "secrets/"` 不会复制 `secrets/` 里的任何文件。这一点与 rclone 不同，原因见 [ADR 0005](docs/adr/0005-use-rclone-filter-with-directory-excludes-first.md)。
 
 ## 退出码
 

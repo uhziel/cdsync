@@ -88,6 +88,14 @@ func TestFilter_File(t *testing.T) {
 			matches: []string{"other/a", "dir2/sub/a"},
 			others:  []string{"dir1/deep/a", "dir2/a"},
 		},
+		{
+			// 排除的目录规则先于 include 生效：被排除的目录连同里面的文件一起出局。
+			// rclone 原样做会复制 secrets/backup.jpg（见 ADR 0005）。
+			include: []string{"*.jpg"},
+			exclude: []string{"secrets/"},
+			matches: []string{"a.jpg", "photos/a.jpg"},
+			others:  []string{"secrets/backup.jpg", "secrets/deep/backup.jpg", "x/secrets/backup.jpg"},
+		},
 	}
 	for _, c := range cases {
 		f := newFilter(t, c.include, c.exclude)
@@ -138,15 +146,16 @@ func TestFilter_Dir(t *testing.T) {
 			skip:    []string{"a", "a/b"},
 		},
 		{
+			// 只有 a 的直接子文件匹配，a 的子目录都不用进
 			include: []string{"/a/*.jpg"},
-			enter:   []string{"a", "a/b"},
-			skip:    []string{"b", "c/d"},
+			enter:   []string{"a"},
+			skip:    []string{"a/b", "b", "c/d"},
 		},
 		{
-			// 目录规则本身不包含文件，只用来决定进入哪些目录
+			// 目录规则只决定是否进入这个目录本身；子目录和文件都要靠别的规则
 			include: []string{"/directory/"},
-			enter:   []string{"directory", "directory/sub"},
-			skip:    []string{"other"},
+			enter:   []string{"directory"},
+			skip:    []string{"directory/sub", "other"},
 		},
 		{
 			// 目录规则对其子目录同样生效，所以 a/cache 也不进
@@ -163,9 +172,9 @@ func TestFilter_Dir(t *testing.T) {
 			skip:    []string{"dir1", "dir2", "dir1/inner"},
 		},
 		{
-			// 只排除、不包含时不裁剪目录；其中的文件由文件规则决定
+			// 含 ** 的规则同时也是目录规则，excl 整个不进；里面的文件本来也不会复制
 			exclude: []string{"/excl/**"},
-			enter:   []string{"excl", "excl/sub"},
+			skip:    []string{"excl", "excl/sub"},
 		},
 	}
 	for _, c := range cases {
@@ -191,9 +200,13 @@ func TestFilter_PrunedDirsHoldNoIncludedFiles(t *testing.T) {
 		{include: []string{"/directory/"}},
 		{include: []string{"*.jpg"}, exclude: []string{"cache/", "node_modules/"}},
 		{include: []string{"*.pdf"}, exclude: []string{"/dir1/", "/dir2/"}},
+		{include: []string{"*.jpg"}, exclude: []string{"secret/**"}},
 	} {
 		f := newFilter(t, c.include, c.exclude)
-		for _, file := range []string{"a/x.jpg", "a/b/x.jpg", "b/x.jpg", "cache/x.jpg", "node_modules/x.jpg", "x.jpg", "a.jpg"} {
+		for _, file := range []string{
+			"a/x.jpg", "a/b/x.jpg", "a/b/c/x.jpg", "b/x.jpg", "cache/x.jpg", "cache/deep/x.jpg",
+			"node_modules/x.jpg", "secret/x.jpg", "secret/deep/x.jpg", "x.jpg", "x/y/z.jpg", "a.jpg",
+		} {
 			if dir, _, _ := strings.Cut(file, "/"); dir != file && f.File(file) && !f.Dir(dir) {
 				t.Errorf("include=%v exclude=%v: %q 会被复制，但目录 %q 不会被遍历", c.include, c.exclude, file, dir)
 			}
@@ -208,9 +221,50 @@ func TestFilter_InvalidPattern(t *testing.T) {
 		{exclude: []string{"\\"}},
 		{exclude: []string{""}},
 		{exclude: []string{"/"}},
+		{exclude: []string{"***"}},       // rclone 拒绝连续三个星号
+		{exclude: []string{`{{*.txt}}`}}, // 内嵌正则里 * 前面没有东西
+		{exclude: []string{`\q`}},        // 不是正则的转义
 	} {
 		if _, err := NewFilter(c.include, c.exclude); err == nil {
 			t.Errorf("include=%v exclude=%v: 非法规则应该报错", c.include, c.exclude)
+		}
+	}
+}
+
+// 报错说明是中文的，带上选项名和规则本身。
+func TestFilter_InvalidPatternMessage(t *testing.T) {
+	for _, c := range []struct {
+		include, exclude []string
+		want             string
+	}{
+		{include: []string{"*.jpg", "a["}, want: `--include 的规则 "a[" 无效`},
+		{exclude: []string{"a{b"}, want: `--exclude 的规则 "a{b" 无效`},
+		{exclude: []string{"\\"}, want: `--exclude 的规则 "\\" 无效: 反斜杠后面没有字符`},
+	} {
+		_, err := NewFilter(c.include, c.exclude)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("include=%v exclude=%v: 报错应该包含 %q，实际是 %v", c.include, c.exclude, c.want, err)
+		}
+	}
+}
+
+// rclone 推不出目录规则的 include（花括号里有 /、或内嵌正则）会退化成遍历所有目录，
+// 文件照样按规则匹配。
+func TestFilter_BracesAndRegexp(t *testing.T) {
+	f := newFilter(t, []string{`{{.*\.jpg}}`, "{a,b}/*.png"}, nil)
+	for _, p := range []string{"x.jpg", "deep/x.jpg", "a/y.png", "b/y.png"} {
+		if !f.File(p) {
+			t.Errorf("%q 应该参与复制", p)
+		}
+	}
+	for _, p := range []string{"x.png", "c/y.png", "a/x.gif", "b/deep/y.png"} {
+		if f.File(p) {
+			t.Errorf("%q 不应该参与复制", p)
+		}
+	}
+	for _, d := range []string{"a", "a/c", "photos", "c/d/e"} {
+		if !f.Dir(d) {
+			t.Errorf("应该进入目录 %q", d)
 		}
 	}
 }
