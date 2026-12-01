@@ -445,7 +445,7 @@ func TestRun_FiltersAndSkipsSymlinks(t *testing.T) {
 	if err := os.Symlink(filepath.Join(fx.src, "a.txt"), link); err != nil {
 		t.Skipf("无法创建符号链接: %v", err)
 	}
-	filter, err := NewFilter([]string{"*.txt"}, []string{"cache/"})
+	filter, err := NewFilter([]string{"*.txt"}, []string{"cache/"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,6 +459,29 @@ func TestRun_FiltersAndSkipsSymlinks(t *testing.T) {
 		t.Errorf("上传的是 %s", got)
 	}
 	// 被过滤的目录、没有文件要传的目录都不去列举。
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase {
+		t.Errorf("列举的目标目录: %s", got)
+	}
+}
+
+func TestRun_SizeRuleFiltersFilesAndSkipsTheirDirectories(t *testing.T) {
+	fx := newFixture(t, map[string]string{
+		"five.txt": "12345", "six.txt": "123456", "big/other.bin": "0123456789",
+	})
+	filter, err := NewFilter(nil, nil, "5B")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := fx.mustRun(t, Options{Filter: filter})
+	// 等于阈值的传，超过的被过滤；被过滤是用户的要求，不算失败。
+	if st.Uploaded != 1 || st.Failed != 0 || st.Unchanged != 0 || st.Filtered != 2 || st.FilteredBySize != 2 {
+		t.Fatalf("%+v", st)
+	}
+	if got := fx.be.uploads[0]; got != "/apps/cdsync/five.txt" {
+		t.Errorf("上传的是 %s", got)
+	}
+	// big/ 里只有超过阈值的文件，不用去问网盘。
 	if got := strings.Join(fx.be.lists, ","); got != remoteBase {
 		t.Errorf("列举的目标目录: %s", got)
 	}

@@ -17,13 +17,22 @@ import (
 // 排除的目录规则、全部包含规则、其余排除规则，最后在给了包含规则时补一条
 // “排除一切”。首个匹配的规则生效。排除的目录规则排在最前，是为了让被排除的
 // 目录连同里面的文件一起出局，哪怕其中的文件能被包含规则匹配上。
+// 大小规则（--max-size）不在这些规则之列：它按文件大小单独判断，与文件名规则同时满足才复制。
 type Filter struct {
 	f   *filter.Filter
 	dir func(string) (bool, error)
+	max fs.SizeSuffix // 负值表示不限
 }
 
-// NewFilter 解析包含与排除规则。两者都为空时放行一切。
-func NewFilter(include, exclude []string) (*Filter, error) {
+// NewFilter 解析包含与排除规则以及大小规则。规则都为空、maxSize 也为空时放行一切。
+func NewFilter(include, exclude []string, maxSize string) (*Filter, error) {
+	// rclone 的大小语法：裸数字按 KiB，支持 B/K/M/G/T/P 等后缀，off 表示不限。
+	max := fs.SizeSuffix(-1)
+	if maxSize != "" {
+		if err := max.Set(maxSize); err != nil {
+			return nil, fmt.Errorf("--max-size 的值 %q 无效: %w", maxSize, err)
+		}
+	}
 	// rclone 的日志走它自己的 logger，而 copy 的输出只能有 cdsync 自己的文本。
 	fs.SetLogger(slog.NewTextHandler(io.Discard, nil))
 	// nil 表示 rclone 的默认选项：区分大小写，不按大小和时间过滤。
@@ -73,6 +82,7 @@ func NewFilter(include, exclude []string) (*Filter, error) {
 	return &Filter{
 		f:   f,
 		dir: f.IncludeDirectory(context.Background(), nil), // 没有 --exclude-if-present，不需要列出目录内容
+		max: max,
 	}, nil
 }
 
@@ -102,4 +112,13 @@ func (f *Filter) Dir(rel string) bool {
 	// 只有 --exclude-if-present 才会让 rclone 的目录判定出错，cdsync 不用它。
 	include, _ := f.dir(rel)
 	return include
+}
+
+// SizeFits 报告大小为 size 的文件是否没有超出大小规则。没有给 --max-size 时放行一切。
+// 与 rclone 一致，只有严格大于阈值才算超出，等于阈值仍然复制。
+func (f *Filter) SizeFits(size int64) bool {
+	if f == nil || f.max < 0 {
+		return true
+	}
+	return size <= int64(f.max)
 }

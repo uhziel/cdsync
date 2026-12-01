@@ -35,14 +35,15 @@ type Options struct {
 
 // Stats 是一次复制的结算。
 type Stats struct {
-	Uploaded  int64    // 成功复制的文件数
-	Bytes     int64    // 成功复制的字节数
-	Unchanged int64    // 未变化、没有复制的文件数
-	Planned   int64    // dry-run 下本应复制的文件数
-	Failed    int64    // 失败的文件数
-	Skipped   int64    // 超过单文件上限被跳过的文件数
-	Filtered  int64    // 被过滤的文件、符号链接，以及整棵被剪掉的目录
-	Failures  []string // 每个失败文件的说明
+	Uploaded       int64    // 成功复制的文件数
+	Bytes          int64    // 成功复制的字节数
+	Unchanged      int64    // 未变化、没有复制的文件数
+	Planned        int64    // dry-run 下本应复制的文件数
+	Failed         int64    // 失败的文件数
+	Skipped        int64    // 超过单文件上限被跳过的文件数
+	Filtered       int64    // 被过滤的文件、符号链接、整棵被剪掉的目录，以及超过大小规则的文件
+	FilteredBySize int64    // 其中被大小规则过滤的文件数，已计入 Filtered
+	Failures       []string // 每个失败文件的说明
 }
 
 type task struct {
@@ -175,6 +176,7 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 			c.add(func(s *Stats) { s.Filtered++ })
 			return nil
 		}
+		// 先判名字：被名字规则排除的文件不必 stat。
 		if !opt.Filter.File(rel) {
 			c.add(func(s *Stats) { s.Filtered++ })
 			return nil
@@ -185,6 +187,13 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 		info, err := d.Info()
 		if err != nil {
 			c.fail(rel, err)
+			return nil
+		}
+		if !opt.Filter.SizeFits(info.Size()) {
+			c.add(func(s *Stats) {
+				s.Filtered++
+				s.FilteredBySize++
+			})
 			return nil
 		}
 		files = append(files, task{rel: rel, path: p, size: info.Size(), mtime: info.ModTime().Unix()})

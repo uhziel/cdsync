@@ -41,6 +41,7 @@ cdsync copy ~/Documents bd:
 cdsync copy ~/Documents bd:backups --transfers 4
 cdsync copy ~/Documents bd: --dry-run
 cdsync copy ~/Photos bd: --include "*.jpg" --include "*.heic" --exclude "*.tmp"
+cdsync copy ~/Movies bd: --max-size 4G
 
 # 查看配额信息 / 网盘目录 / 登出
 cdsync about
@@ -67,6 +68,14 @@ cdsync copy ~/Photos bd: --include "*.jpg" --include "*.png" --include "*.heic" 
 - **以 `/` 结尾的规则是目录规则**。排除 `dir/` 等同于排除 `dir/**`，整个目录都不进。包含 `dir/` 只决定进入这个目录本身，子目录和文件仍要靠别的规则；要包含整个目录，写 `dir/**`。
 - **先检查全部 `--include`，再检查全部 `--exclude`**，第一条匹配的规则生效。给了 `--include` 时，没被任何规则匹配到的文件都被排除。
 - **排除的目录规则先于 `--include` 生效**：`--include "*.jpg" --exclude "secrets/"` 不会复制 `secrets/` 里的任何文件。这一点与 rclone 不同，原因见 [ADR 0005](docs/adr/0005-use-rclone-filter-with-directory-excludes-first.md)。
+
+**大小规则**：`--max-size` 让文件大小也参与过滤，超过它的文件不复制。单位和后缀与 rclone 相同：裸数字按 KiB（`--max-size 100` 是 100 KiB，不是 100 字节），后缀 `B` 是字节，`K`、`M`、`G`、`T`、`P` 是 1024 的幂（也可以写 `KiB`、`MiB`），可以带小数，`off` 表示不限。大小恰好等于阈值的文件仍会复制。
+
+```bash
+cdsync copy ~/Movies bd: --max-size 4G
+```
+
+大小和文件名是“同时满足”的关系：没被 `--include`/`--exclude` 排除、并且没超过阈值的文件才复制。被大小规则过滤的文件算“被过滤”，不参与和目标比对，也不算失败。它和“单文件上限”是两回事：`--max-size` 设得比账号的上限还大时，超过上限的文件仍会去传，然后被跳过。
 
 ## 退出码
 

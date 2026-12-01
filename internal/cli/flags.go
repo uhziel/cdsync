@@ -21,6 +21,12 @@ func (fl *flags) last(name string) string {
 	return v[len(v)-1]
 }
 
+// has 报告需要值的选项是否出现过，用来区分“没给”和“给了空值”。
+func (fl *flags) has(name string) bool {
+	_, ok := fl.values[name]
+	return ok
+}
+
 // parseFlags 解析参数。选项可以出现在位置参数前后；-- 之后的参数都当作位置参数。
 func parseFlags(args, valueNames, boolNames []string) (*flags, error) {
 	fl := &flags{values: map[string][]string{}, bools: map[string]bool{}}

@@ -24,7 +24,7 @@ const (
 
 func copyCmd(ctx context.Context, args []string, stderr io.Writer) int {
 	const usage = "用法: cdsync copy <源目录> bd:[子路径] [选项]"
-	fl, err := parseFlags(args, []string{"transfers", "include", "exclude"}, []string{"dry-run"})
+	fl, err := parseFlags(args, []string{"transfers", "include", "exclude", "max-size"}, []string{"dry-run"})
 	if err != nil {
 		return cannotStart(stderr, err)
 	}
@@ -40,7 +40,11 @@ func copyCmd(ctx context.Context, args []string, stderr io.Writer) int {
 		}
 		transfers = n
 	}
-	filter, err := copier.NewFilter(fl.values["include"], fl.values["exclude"])
+	maxSize := fl.last("max-size")
+	if fl.has("max-size") && maxSize == "" {
+		return cannotStart(stderr, errors.New("--max-size 的值不能为空；不限请写 off"))
+	}
+	filter, err := copier.NewFilter(fl.values["include"], fl.values["exclude"], maxSize)
 	if err != nil {
 		return cannotStart(stderr, err)
 	}
@@ -128,6 +132,9 @@ func printSummary(w io.Writer, st *copier.Stats, dryRun bool) {
 	}
 	if st.Filtered > 0 {
 		fmt.Fprintf(w, "，被过滤 %d 个", st.Filtered)
+		if st.FilteredBySize > 0 {
+			fmt.Fprintf(w, "（超过大小规则 %d 个）", st.FilteredBySize)
+		}
 	}
 	fmt.Fprintln(w)
 }

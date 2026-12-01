@@ -36,6 +36,7 @@ copy 总会显示进度，不需要额外选项。copy 的选项:
   --transfers N      并发上传数，默认 3，取值 1-8
   --include 规则     只复制匹配的文件；可重复，规则语法同 rclone
   --exclude 规则     不复制匹配的文件；可重复，先检查 include 再检查 exclude
+  --max-size 大小    超过这个大小的文件不复制；默认单位 KiB，off 表示不限
   --dry-run          只列出将要上传的文件
 
 目标 bd: 指应用目录，在网盘里位于“我的应用数据/<应用目录名>”。

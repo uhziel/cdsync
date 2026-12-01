@@ -239,3 +239,47 @@ func TestEndToEnd(t *testing.T) {
 		e.assert(code, out, exitCannotStart, "cdsync login")
 	})
 }
+
+func TestEndToEndMaxSize(t *testing.T) {
+	e := newE2E(t, map[string]string{"small.txt": "12345", "big.bin": "123456"})
+	if code, out := e.run(t.Context(), "login"); code != exitOK {
+		t.Fatalf("login: %d %s", code, out)
+	}
+
+	t.Run("dry-run filters by size", func(t *testing.T) {
+		code, out := e.copy("--dry-run", "--max-size", "5B")
+		e.assert(code, out, exitOK, "DRY-RUN: 将上传 small.txt", "将上传 1 个", "被过滤 1 个（超过大小规则 1 个）")
+		if strings.Contains(out, "big.bin") {
+			t.Errorf("超过大小规则的文件不该出现在 dry-run 里:\n%s", out)
+		}
+	})
+
+	t.Run("copy filters by size", func(t *testing.T) {
+		code, out := e.copy("--max-size", "5B")
+		e.assert(code, out, exitOK, "上传 1 个 (5 B)", "被过滤 1 个（超过大小规则 1 个）")
+		if _, ok := e.srv.uploaded["/apps/cdsync/big.bin"]; ok {
+			t.Error("超过大小规则的文件不该上传")
+		}
+	})
+
+	t.Run("off means no limit", func(t *testing.T) {
+		code, out := e.copy("--max-size", "off")
+		e.assert(code, out, exitOK, "上传 1 个 (6 B)")
+	})
+
+	t.Run("filtered file is not compared against target", func(t *testing.T) {
+		// big.bin 已经在目标上了，但被大小规则挡在比对之前，所以算被过滤而不是未变化。
+		code, out := e.copy("--max-size", "5B")
+		e.assert(code, out, exitOK, "上传 0 个", "未变化 1 个", "被过滤 1 个（超过大小规则 1 个）")
+	})
+
+	t.Run("invalid value gives exit 2", func(t *testing.T) {
+		code, out := e.copy("--max-size", "1X")
+		e.assert(code, out, exitCannotStart, `--max-size 的值 "1X" 无效`)
+	})
+
+	t.Run("empty value gives exit 2", func(t *testing.T) {
+		code, out := e.copy("--max-size=")
+		e.assert(code, out, exitCannotStart, "--max-size 的值不能为空")
+	})
+}

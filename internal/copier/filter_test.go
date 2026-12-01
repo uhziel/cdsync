@@ -7,7 +7,7 @@ import (
 
 func newFilter(t *testing.T, include, exclude []string) *Filter {
 	t.Helper()
-	f, err := NewFilter(include, exclude)
+	f, err := NewFilter(include, exclude, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestFilter_InvalidPattern(t *testing.T) {
 		{exclude: []string{`{{*.txt}}`}}, // 内嵌正则里 * 前面没有东西
 		{exclude: []string{`\q`}},        // 不是正则的转义
 	} {
-		if _, err := NewFilter(c.include, c.exclude); err == nil {
+		if _, err := NewFilter(c.include, c.exclude, ""); err == nil {
 			t.Errorf("include=%v exclude=%v: 非法规则应该报错", c.include, c.exclude)
 		}
 	}
@@ -241,7 +241,7 @@ func TestFilter_InvalidPatternMessage(t *testing.T) {
 		{exclude: []string{"a{b"}, want: `--exclude 的规则 "a{b" 无效`},
 		{exclude: []string{"\\"}, want: `--exclude 的规则 "\\" 无效: 反斜杠后面没有字符`},
 	} {
-		_, err := NewFilter(c.include, c.exclude)
+		_, err := NewFilter(c.include, c.exclude, "")
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("include=%v exclude=%v: 报错应该包含 %q，实际是 %v", c.include, c.exclude, c.want, err)
 		}
@@ -265,6 +265,54 @@ func TestFilter_BracesAndRegexp(t *testing.T) {
 	for _, d := range []string{"a", "a/c", "photos", "c/d/e"} {
 		if !f.Dir(d) {
 			t.Errorf("应该进入目录 %q", d)
+		}
+	}
+}
+
+// 大小规则沿用 rclone 的 SizeSuffix：裸数字按 KiB，等于阈值仍复制，off 表示不限。
+func TestFilter_SizeFits(t *testing.T) {
+	cases := []struct {
+		max  string
+		size int64
+		want bool
+	}{
+		{"", 1 << 40, true},         // 没给 --max-size
+		{"off", 1 << 40, true},      // 显式不限
+		{"1G", 1 << 30, true},       // 等于阈值
+		{"1G", 1<<30 + 1, false},    // 超过一字节
+		{"1g", 1 << 30, true},       // 后缀不分大小写
+		{"100", 100 << 10, true},    // 裸数字按 KiB
+		{"100", 100<<10 + 1, false}, // 裸数字按 KiB
+		{"1KiB", 1024, true},        // 显式的二进制单位
+		{"1.5M", 1536 << 10, true},  // 允许小数
+		{"0", 0, true},              // 0 是有效阈值：只复制空文件
+		{"0", 1, false},
+	}
+	for _, c := range cases {
+		f, err := NewFilter(nil, nil, c.max)
+		if err != nil {
+			t.Fatalf("--max-size %q: %v", c.max, err)
+		}
+		if got := f.SizeFits(c.size); got != c.want {
+			t.Errorf("--max-size %q, size %d: SizeFits = %v, want %v", c.max, c.size, got, c.want)
+		}
+	}
+	// nil Filter 等价于没有规则。
+	var nilFilter *Filter
+	if !nilFilter.SizeFits(1 << 40) {
+		t.Error("nil Filter 应该放行一切")
+	}
+}
+
+func TestFilter_InvalidMaxSize(t *testing.T) {
+	for _, max := range []string{"1X", "abc", "-1", "1MB"} {
+		_, err := NewFilter(nil, nil, max)
+		if err == nil {
+			t.Errorf("--max-size %q 应该报错", max)
+			continue
+		}
+		if want := `--max-size 的值 "` + max + `" 无效`; !strings.Contains(err.Error(), want) {
+			t.Errorf("--max-size %q: 报错应该包含 %q，实际是 %v", max, want, err)
 		}
 	}
 }
