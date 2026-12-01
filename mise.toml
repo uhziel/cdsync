@@ -1,2 +1,25 @@
 [env]
 _.file = [".env", ".env.local"]
+
+[tasks.run]
+description = "在本机运行 cdsync，参数原样透传（mise run run -- copy ~/Documents bd:）"
+run = 'go run ./cmd/cdsync'
+
+[tasks.release]
+description = "按 git describe 的版本交叉编译各平台二进制到 dist/"
+run = '''
+set -euxo pipefail
+version=$(git describe --tags --always)
+rm -rf dist
+mkdir -p dist
+for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64; do
+  os=${target%/*}
+  arch=${target#*/}
+  ext=
+  if [ "$os" = windows ]; then ext=.exe; fi
+  out="dist/cdsync-$version-$os-$arch$ext"
+  GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath \
+    -ldflags "-s -w -X main.version=$version" -o "$out" ./cmd/cdsync
+  echo "$out"
+done
+'''
