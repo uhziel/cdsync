@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"syscall"
+
+	"golang.org/x/term"
 )
 
 var setConsoleMode = syscall.NewLazyDLL("kernel32.dll").NewProc("SetConsoleMode")
@@ -18,8 +20,7 @@ func isTerminal(w io.Writer) bool {
 	if !ok {
 		return false
 	}
-	var mode uint32
-	return syscall.GetConsoleMode(syscall.Handle(f.Fd()), &mode) == nil
+	return term.IsTerminal(int(f.Fd()))
 }
 
 func enableANSI(w io.Writer) {

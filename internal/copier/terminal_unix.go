@@ -5,6 +5,8 @@ package copier
 import (
 	"io"
 	"os"
+
+	"golang.org/x/term"
 )
 
 func isTerminal(w io.Writer) bool {
@@ -12,8 +14,7 @@ func isTerminal(w io.Writer) bool {
 	if !ok {
 		return false
 	}
-	info, err := f.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(int(f.Fd()))
 }
 
 // enableANSI 在类 Unix 终端上什么都不用做。
