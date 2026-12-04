@@ -195,7 +195,7 @@ func TestBackend_ListReturnsFilesAndRemembersDirectories(t *testing.T) {
 	b := NewBackend(&Session{Scene: scene.New(client)})
 	ctx := t.Context()
 
-	got, err := b.List(ctx, "/apps/cdsync/docs")
+	got, subdirs, err := b.List(ctx, "/apps/cdsync/docs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,13 +208,18 @@ func TestBackend_ListReturnsFilesAndRemembersDirectories(t *testing.T) {
 	if _, ok := got["sub"]; ok {
 		t.Error("子目录不应该算作文件")
 	}
+	// 子目录和文件来自同一次请求，翻页时也不例外。
+	if len(subdirs) != 1 || !subdirs["sub"] {
+		t.Errorf("子目录 = %v, want [sub]", subdirs)
+	}
 	if strings.Join(calls, ";") != "/apps/cdsync/docs start=0 limit=1000;/apps/cdsync/docs start=1000 limit=1000" {
 		t.Errorf("分页请求:\n%s", strings.Join(calls, "\n"))
 	}
 
 	for _, dir := range []string{"/apps/cdsync/missing", "/apps/cdsync/empty-but-existing"} {
-		if got, err := b.List(ctx, dir); err != nil || len(got) != 0 {
-			t.Errorf("List(%s) = %v, %v", dir, got, err)
+		files, subdirs, err := b.List(ctx, dir)
+		if err != nil || len(files) != 0 || len(subdirs) != 0 {
+			t.Errorf("List(%s) = %v, %v, %v", dir, files, subdirs, err)
 		}
 	}
 
@@ -247,7 +252,7 @@ func TestBackend_ListFailsWhenDirectoryVanishesMidway(t *testing.T) {
 	client := api.NewClient(api.WithBaseURL(srv.URL), api.WithAccessToken("t"))
 	b := NewBackend(&Session{Scene: scene.New(client)})
 
-	if _, err := b.List(t.Context(), "/apps/cdsync/docs"); err == nil {
+	if _, _, err := b.List(t.Context(), "/apps/cdsync/docs"); err == nil {
 		t.Fatal("翻页途中目录消失应该返回错误")
 	}
 }
@@ -261,7 +266,7 @@ func TestBackend_ListClassifiesErrors(t *testing.T) {
 		}
 		return 0
 	})
-	_, err := b.List(t.Context(), "/apps/cdsync")
+	_, _, err := b.List(t.Context(), "/apps/cdsync")
 	if err == nil || backend.KindOf(err) != backend.KindRateLimited {
 		t.Errorf("List 被限流时应返回 KindRateLimited，得到 %v", err)
 	}

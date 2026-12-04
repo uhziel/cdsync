@@ -19,6 +19,7 @@ type fakeBaidu struct {
 	mu       sync.Mutex
 	polls    int
 	uploaded map[string]remoteFile // 目标路径 → 文件
+	lists    []string              // 列举和 MkdirAll 探测过的目录，按请求的先后
 	listFail string                // 设成某个目录后，列举它一律失败
 }
 
@@ -47,6 +48,7 @@ func (f *fakeBaidu) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case q.Get("method") == "list" && q.Get("dir") == f.listFail:
 		json(`{"errno":-6,"errmsg":"access denied"}`)
 	case q.Get("method") == "list":
+		f.lists = append(f.lists, q.Get("dir"))
 		json(f.listing(q.Get("dir")))
 	case r.URL.Path == "/rest/2.0/xpan/file" && r.Form.Get("isdir") == "1":
 		json(`{"errno":0,"fs_id":3,"path":"` + r.Form.Get("path") + `"}`)
@@ -146,13 +148,17 @@ func TestEndToEnd(t *testing.T) {
 	t.Run("dry-run", func(t *testing.T) {
 		code, out := e.copy("--dry-run")
 		e.assert(code, out, exitOK, "DRY-RUN: 将上传 a.txt", "DRY-RUN: 将上传 sub/b.txt", "将上传 2 个", "未变化 0 个")
-		// 配置目录里只该有令牌，不再有清单和锁。
+		// 配置目录里只该有令牌
 		entries, err := os.ReadDir(os.Getenv("CDSYNC_CONFIG_DIR"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(entries) != 1 || entries[0].Name() != "token.json" {
 			t.Errorf("dry-run 之后配置目录里只该有 token.json，发现了 %v", entries)
+		}
+		// 目标是空的：只列一次应用目录，sub 不在它的子目录里，就是空的，不用再问。
+		if got := strings.Join(e.srv.lists, ","); got != "/apps/cdsync" {
+			t.Errorf("目标为空时列举的目录: %s", got)
 		}
 	})
 
@@ -169,8 +175,13 @@ func TestEndToEnd(t *testing.T) {
 	})
 
 	t.Run("second copy skips unchanged", func(t *testing.T) {
+		e.srv.lists = nil
 		code, out := e.copy()
 		e.assert(code, out, exitOK, "上传 0 个", "未变化 2 个")
+		// 目标上有了 sub：应用目录列出它之后，再列它来比对文件。
+		if got := strings.Join(e.srv.lists, ","); got != "/apps/cdsync,/apps/cdsync/sub" {
+			t.Errorf("目标上都有时列举的目录: %s", got)
+		}
 	})
 
 	t.Run("file removed on target is uploaded again", func(t *testing.T) {

@@ -77,23 +77,26 @@ func (b *Backend) ensureDir(ctx context.Context, dir string) error {
 // listPageSize 是列举目录时每页请求的条数，也是开放平台建议的上限。
 const listPageSize = 1000
 
-// List 列出 dir 下一层的文件。dir 不存在时返回空的结果，不算错误。
+// List 列出 dir 下一层的文件和子目录。dir 不存在时返回空的结果，不算错误。
 // 列举成功的目录同时被记为已存在，之后的 MkdirAll 不再探测它。
-func (b *Backend) List(ctx context.Context, dir string) (map[string]backend.File, error) {
+func (b *Backend) List(ctx context.Context, dir string) (map[string]backend.File, map[string]bool, error) {
 	files := map[string]backend.File{}
+	subdirs := map[string]bool{}
 	for start := 0; ; start += listPageSize {
 		entries, err := b.listPage(ctx, dir, start)
 		if err != nil {
 			// 只有第一页的 -9 才说明目录不存在；翻页途中目录不见了，
 			// 前面几页的结果不完整，不能当成列完了。
 			if start == 0 && api.IsErrno(err, api.ErrnoPathNotExist) {
-				return files, nil
+				return files, subdirs, nil
 			}
-			return nil, classify(err)
+			return nil, nil, classify(err)
 		}
 		for _, e := range entries {
 			if e.Isdir == 0 {
 				files[e.ServerFilename] = backend.File{Size: e.Size, ModTime: e.LocalMtime}
+			} else {
+				subdirs[e.ServerFilename] = true
 			}
 		}
 		if len(entries) < listPageSize {
@@ -112,7 +115,7 @@ func (b *Backend) List(ctx context.Context, dir string) (map[string]backend.File
 		b.dirs[d] = true
 	}
 	b.mu.Unlock()
-	return files, nil
+	return files, subdirs, nil
 }
 
 func (b *Backend) listPage(ctx context.Context, dir string, start int) ([]*api.ListFileInfo, error) {

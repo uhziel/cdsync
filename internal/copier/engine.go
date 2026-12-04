@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,17 +53,134 @@ type task struct {
 	path  string // 本地绝对路径
 	size  int64
 	mtime int64 // 修改时间，Unix 秒；网盘只记到秒
+	di    int   // 所在目标目录在 dirs 里的下标
 }
 
 // listing 是列举目标的进度，只在终端的进度区里显示。
 type listing struct {
 	active atomic.Bool
-	done   atomic.Int64
+	done   atomic.Int64 // 已有结论的目录：列过的，或由上级目录断定为空的
 	total  atomic.Int64
 }
 
 func (l *listing) line() string {
-	return fmt.Sprintf("正在比对目标: 已列 %d / 共 %d 个目录", l.done.Load(), l.total.Load())
+	return fmt.Sprintf("正在比对目标: 已比对 %d / 共 %d 个目录", l.done.Load(), l.total.Load())
+}
+
+// dirNode 是要比对的一个目标目录。所有要比对的目录按层级组成一棵树：
+// 上级目录列举过了，就知道哪些下级目录确实存在。
+type dirNode struct {
+	dir      string // 目标上的路径
+	name     string // 目录名，根节点为空
+	children []*dirNode
+	needs    bool                    // 源里有文件要与这个目录比对
+	files    map[string]backend.File // 列举成功后，其中的文件
+	subdirs  map[string]bool         // 列举成功后，其中的子目录
+}
+
+// worth 报告 n 是否单独列举。有文件要比的目录必须列。没有文件要比的目录（源里没有
+// 直接放在其中的文件）只在它下面的子目录不少于两个时才列：列它一次就知道这些子目录
+// 哪些存在，省掉每个子目录各一次的确认，目标上还没有它们时尤其划算；它们都在时多花一次。
+// 只有一个子目录时直接列那个子目录，不会更多。
+func (n *dirNode) worth() bool {
+	return n.needs || len(n.children) >= 2
+}
+
+// count 返回 n 及其之下需要比对的目录数。
+func (n *dirNode) count() int {
+	c := 0
+	if n.needs {
+		c++
+	}
+	for _, child := range n.children {
+		c += child.count()
+	}
+	return c
+}
+
+// buildTree 把需要比对的目标目录 dirs 组成树，返回根和 dirs 里每个目录对应的节点。
+// 源里没有直接放着文件的中间目录也补成节点，让上级和下级连得起来。
+func buildTree(remoteBase string, dirs []string) (root *dirNode, nodes []*dirNode) {
+	root = &dirNode{dir: remoteBase}
+	nodes = make([]*dirNode, len(dirs))
+	for i, dir := range dirs {
+		n := root
+		rel, _ := strings.CutPrefix(dir, remoteBase)
+		for seg := range strings.SplitSeq(rel, "/") {
+			if seg == "" {
+				continue
+			}
+			if j := slices.IndexFunc(n.children, func(c *dirNode) bool { return c.name == seg }); j >= 0 {
+				n = n.children[j]
+				continue
+			}
+			child := &dirNode{dir: path.Join(n.dir, seg), name: seg}
+			n.children = append(n.children, child)
+			n = child
+		}
+		n.needs = true
+		nodes[i] = n
+	}
+	return root, nodes
+}
+
+// listLevel 并发列举 level 里值得列举的目录，返回下一层要处理的目录：这一层的目录里
+// 确实存在的子目录。不列的目录，它的子目录原样交给下一层。
+// 上级目录列举过了却没有某个子目录，它就不存在、是空的，连同它之下的目录都不用比对。
+// 任何一个目录列举失败就用 cancel 带上原因取消 lctx，返回 nil。
+func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.Backend, g *gate, transfers int, ls *listing, level []*dirNode) []*dirNode {
+	var toList []*dirNode
+	for _, n := range level {
+		if n.worth() {
+			toList = append(toList, n)
+		}
+	}
+	pending := make(chan *dirNode)
+	var wg sync.WaitGroup
+	for range min(transfers, len(toList)) {
+		wg.Go(func() {
+			for n := range pending {
+				files, subdirs, err := listDir(lctx, be, g, n.dir)
+				if err != nil {
+					cancel(fmt.Errorf("%s: %w", n.dir, err))
+					return
+				}
+				n.files, n.subdirs = files, subdirs
+			}
+		})
+	}
+dispatch:
+	for _, n := range toList {
+		select {
+		case pending <- n:
+		case <-lctx.Done():
+			break dispatch
+		}
+	}
+	close(pending)
+	wg.Wait()
+	if lctx.Err() != nil {
+		return nil
+	}
+
+	next := make([]*dirNode, 0, len(level))
+	for _, n := range level {
+		if !n.worth() {
+			next = append(next, n.children...)
+			continue
+		}
+		if n.needs {
+			ls.done.Add(1)
+		}
+		for _, c := range n.children {
+			if n.subdirs[c.name] {
+				next = append(next, c)
+			} else {
+				ls.done.Add(int64(c.count()))
+			}
+		}
+	}
+	return next
 }
 
 // counter 保存运行中的计数，可并发更新。
@@ -151,7 +270,7 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 
 	// 1. 扫描源。
 	var files []task
-	var dirs []string            // 需要列举的目标目录，按首次出现的顺序
+	var dirs []string            // 需要比对的目标目录，按首次出现的顺序
 	dirIndex := map[string]int{} // 目标目录在 dirs 里的下标
 	walkErr := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -196,13 +315,13 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 			})
 			return nil
 		}
-		files = append(files, task{rel: rel, path: p, size: info.Size(), mtime: info.ModTime().Unix()})
-		// 只列举确实有文件要比的目录；空的、或文件全被过滤的目录不用去问网盘。
+		// 只列确实有文件要比的目录；空的、或文件全被过滤的目录不用去问网盘。
 		dir := path.Join(remoteBase, path.Dir(rel))
 		if _, ok := dirIndex[dir]; !ok {
 			dirIndex[dir] = len(dirs)
 			dirs = append(dirs, dir)
 		}
+		files = append(files, task{rel: rel, path: p, size: info.Size(), mtime: info.ModTime().Unix(), di: dirIndex[dir]})
 		return nil
 	})
 	if walkErr != nil {
@@ -218,7 +337,9 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	}
 
 	// 2. 列举目标。部分结果不可信，所以任何一个目录失败都整次作废。
-	remote := make([]map[string]backend.File, len(dirs))
+	// 按层级列举：上级目录列举过了，它没有的子目录必然是空的，不必再去问。
+	// 目标上还没有这些目录时，列一次应用目录就够了。
+	root, nodes := buildTree(remoteBase, dirs)
 	ls.total.Store(int64(len(dirs)))
 	ls.active.Store(len(dirs) > 0)
 	// dry-run 没有进度协程，列举期间自己把这一行画在终端里，列完再擦掉。
@@ -226,31 +347,10 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 		d.showListing("正在比对目标")
 	}
 	lctx, cancel := context.WithCancelCause(ctx)
-	pending := make(chan int)
-	var wg sync.WaitGroup
-	for range min(opt.Transfers, len(dirs)) {
-		wg.Go(func() {
-			for i := range pending {
-				found, err := listDir(lctx, be, g, dirs[i])
-				if err != nil {
-					cancel(fmt.Errorf("%s: %w", dirs[i], err))
-					return
-				}
-				remote[i] = found
-				ls.done.Add(1)
-			}
-		})
+	level := []*dirNode{root}
+	for len(level) > 0 && lctx.Err() == nil {
+		level = listLevel(lctx, cancel, be, g, opt.Transfers, ls, level)
 	}
-listing:
-	for i := range dirs {
-		select {
-		case pending <- i:
-		case <-lctx.Done():
-			break listing
-		}
-	}
-	close(pending)
-	wg.Wait()
 	if opt.DryRun {
 		d.hideListing()
 	}
@@ -270,7 +370,7 @@ listing:
 	var queue []task
 	var unchanged int64
 	for _, f := range files {
-		if r, ok := remote[dirIndex[path.Join(remoteBase, path.Dir(f.rel))]][path.Base(f.rel)]; ok && r.Size == f.size && r.ModTime == f.mtime {
+		if r, ok := nodes[f.di].files[path.Base(f.rel)]; ok && r.Size == f.size && r.ModTime == f.mtime {
 			unchanged++
 			continue
 		}
@@ -281,6 +381,7 @@ listing:
 
 	// 4. 上传。
 	tasks := make(chan task, opt.Transfers*4)
+	var wg sync.WaitGroup
 	for range opt.Transfers {
 		wg.Go(func() {
 			worker(ctx, be, tasks, remoteBase, opt, g, c, d)
@@ -336,20 +437,20 @@ func worker(ctx context.Context, be backend.Backend, tasks <-chan task, remoteBa
 }
 
 // listDir 列举 dir，被限流时暂停后重试。
-func listDir(ctx context.Context, be backend.Backend, g *gate, dir string) (map[string]backend.File, error) {
+func listDir(ctx context.Context, be backend.Backend, g *gate, dir string) (map[string]backend.File, map[string]bool, error) {
 	for attempt := 0; ; attempt++ {
 		if err := g.wait(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		files, err := be.List(ctx, dir)
+		files, subdirs, err := be.List(ctx, dir)
 		if err == nil {
-			return files, nil
+			return files, subdirs, nil
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 		if backend.KindOf(err) != backend.KindRateLimited || attempt >= maxRateLimitRetries {
-			return nil, err
+			return nil, nil, err
 		}
 		g.pauseFor(rateLimitBackoff << attempt)
 	}

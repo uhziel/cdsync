@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -16,7 +17,7 @@ import (
 	"cdsync/internal/backend"
 )
 
-// fakeBackend 模拟网盘：remote 是目标上现有的文件，上传成功后记进去。
+// fakeBackend 模拟网盘：remote 是目标上现有的目录 → 其中的文件，键就是目标上存在的目录。
 // 它记录调用，并按目标目录（列举）或远端路径（上传）依次返回预设的错误。
 type fakeBackend struct {
 	mu       sync.Mutex
@@ -34,10 +35,11 @@ func (f *fakeBackend) MkdirAll(_ context.Context, dir string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.mkdirs = append(f.mkdirs, dir)
+	f.mkdir(dir)
 	return nil
 }
 
-func (f *fakeBackend) List(ctx context.Context, dir string) (map[string]backend.File, error) {
+func (f *fakeBackend) List(ctx context.Context, dir string) (map[string]backend.File, map[string]bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lists = append(f.lists, dir)
@@ -45,13 +47,19 @@ func (f *fakeBackend) List(ctx context.Context, dir string) (map[string]backend.
 		f.listHook(dir)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if q := f.listErrs[dir]; len(q) > 0 {
 		f.listErrs[dir] = q[1:]
-		return nil, q[0]
+		return nil, nil, q[0]
 	}
-	return f.remote[dir], nil
+	subdirs := map[string]bool{}
+	for d := range f.remote {
+		if path.Dir(d) == dir {
+			subdirs[path.Base(d)] = true
+		}
+	}
+	return f.remote[dir], subdirs, nil
 }
 
 func (f *fakeBackend) Upload(_ context.Context, localPath, remote string) error {
@@ -79,10 +87,21 @@ func (f *fakeBackend) Upload(_ context.Context, localPath, remote string) error 
 func (f *fakeBackend) put(remote string, file backend.File) {
 	dir, base := path.Split(remote)
 	dir = strings.TrimSuffix(dir, "/")
-	if f.remote[dir] == nil {
-		f.remote[dir] = map[string]backend.File{}
-	}
+	f.mkdir(dir)
 	f.remote[dir][base] = file
+}
+
+// mkdir 记下目录在目标上存在，它的各级上级目录也随之存在。调用方须持有 f.mu。
+func (f *fakeBackend) mkdir(dir string) {
+	for {
+		if f.remote[dir] == nil {
+			f.remote[dir] = map[string]backend.File{}
+		}
+		if dir == remoteBase || dir == "/" {
+			return
+		}
+		dir = path.Dir(dir)
+	}
 }
 
 func (f *fakeBackend) get(remote string) (backend.File, bool) {
@@ -100,6 +119,17 @@ func (f *fakeBackend) remove(remote string) {
 	delete(f.remote[strings.TrimSuffix(dir, "/")], base)
 }
 
+// removeDir 把目录连同其中的文件从目标上去掉。
+func (f *fakeBackend) removeDir(dir string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for d := range f.remote {
+		if d == dir || strings.HasPrefix(d, dir+"/") {
+			delete(f.remote, d)
+		}
+	}
+}
+
 func (f *fakeBackend) set(remote string, file backend.File) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -108,7 +138,7 @@ func (f *fakeBackend) set(remote string, file backend.File) {
 
 const remoteBase = "/apps/cdsync"
 
-// fixture 建一个源目录和一个对应的目标。
+// fixture 建一个源目录和一个空的目标。
 type fixture struct {
 	src string
 	be  *fakeBackend
@@ -126,12 +156,6 @@ func newFixture(t *testing.T, files map[string]string) *fixture {
 		write(t, filepath.Join(src, filepath.FromSlash(name)), files[name], time.Unix(int64(1_700_000_000+i), 0))
 	}
 	be := &fakeBackend{remote: map[string]map[string]backend.File{}, listErrs: map[string][]error{}, errs: map[string][]error{}}
-	for name := range files {
-		dir := path.Join(remoteBase, path.Dir(name))
-		if be.remote[dir] == nil {
-			be.remote[dir] = map[string]backend.File{}
-		}
-	}
 	return &fixture{src: src, be: be}
 }
 
@@ -187,13 +211,61 @@ func TestRun_UploadsEverythingThenSkipsUnchanged(t *testing.T) {
 	if len(fx.be.mkdirs) != 2 {
 		t.Errorf("每个文件上传前都应确保父目录存在，MkdirAll 调用了 %d 次", len(fx.be.mkdirs))
 	}
-	if got := strings.Join(fx.be.lists, ","); got != "/apps/cdsync,/apps/cdsync/sub" {
+	// 目标是空的：列一次应用目录就知道 sub 不存在，不用再问它。
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase {
 		t.Errorf("列举的目标目录: %s", got)
 	}
 
 	st = fx.mustRun(t, Options{})
 	if st.Uploaded != 0 || st.Unchanged != 2 || len(fx.be.uploads) != 2 {
 		t.Fatalf("第二次应该全部跳过: %+v", st)
+	}
+	// 目标上有了 sub：应用目录列出它之后，再列它来比对文件。
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase+","+remoteBase+","+remoteBase+"/sub" {
+		t.Errorf("列举的目标目录: %s", got)
+	}
+}
+
+func TestRun_ListingFollowsExistingDirectories(t *testing.T) {
+	files := map[string]string{"p/1.txt": "1", "q/2.txt": "2", "r/s/3.txt": "3"}
+	// 应用目录下面没有直接放着文件，但有 p、q 两个以上要确认的子目录：列它一次就知道
+	// 目标是空的。r 自己没有文件要比、只有 s 一个子目录，r 和 s 都不用去问。
+	fx := newFixture(t, files)
+	fx.mustRun(t, Options{})
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase {
+		t.Errorf("目标是空的时列举的目录: %s", got)
+	}
+
+	// 目标上都有了：有文件要比的目录各列一次，r 没有文件要比、只有 s 一个子目录，不列它。
+	// 同一层的目录是并发列的，先后不定，比较前先排序。
+	fx.resetCalls()
+	if st := fx.mustRun(t, Options{}); st.Uploaded != 0 || st.Unchanged != 3 {
+		t.Fatalf("%+v", st)
+	}
+	slices.Sort(fx.be.lists)
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase+","+remoteBase+"/p,"+remoteBase+"/q,"+remoteBase+"/r/s" {
+		t.Errorf("目标上都有时列举的目录: %s", got)
+	}
+
+	// p 在目标上被删了：应用目录列不出它，它就是空的，不再去问，里面的文件直接重传。
+	fx.be.removeDir(remoteBase + "/p")
+	fx.resetCalls()
+	if st := fx.mustRun(t, Options{}); st.Uploaded != 1 || st.Unchanged != 2 {
+		t.Fatalf("%+v", st)
+	}
+	slices.Sort(fx.be.lists)
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase+","+remoteBase+"/q,"+remoteBase+"/r/s" {
+		t.Errorf("p 被删后列举的目录: %s", got)
+	}
+	if got := fx.be.uploads[0]; got != remoteBase+"/p/1.txt" {
+		t.Errorf("上传的是 %s", got)
+	}
+
+	// 单独一条链：源里没有文件直接放在应用目录和 r 里，只为有文件的那一层各问一次。
+	fx = newFixture(t, map[string]string{"r/s/3.txt": "3"})
+	fx.mustRun(t, Options{})
+	if got := strings.Join(fx.be.lists, ","); got != remoteBase+"/r/s" {
+		t.Errorf("单独一条链时列举的目录: %s", got)
 	}
 }
 
@@ -332,8 +404,10 @@ func TestRun_ListFailureAbortsBeforeAnyUpload(t *testing.T) {
 	rateLimitBackoff = time.Millisecond
 	t.Cleanup(func() { rateLimitBackoff = old })
 
-	// sub 列举时一直被限流：重试 5 次后放弃。
+	// sub 列举时一直被限流：重试 5 次后放弃。先让目标上有了这些目录，sub 才会被列举。
 	fx := newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "b"})
+	fx.mustRun(t, Options{})
+	fx.resetCalls()
 	fx.be.listErrs["/apps/cdsync/sub"] = []error{rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited()}
 	st, err := fx.run(t, Options{})
 	assertListAborted(t, fx, st, err, "/apps/cdsync/sub")
@@ -572,7 +646,7 @@ func TestReportProgress_ListingLine(t *testing.T) {
 	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, ls, time.Now())
 	close(stop)
 	<-finished
-	if got := out.String(); got != "正在比对目标: 已列 1 / 共 3 个目录\n\x1b[1A\r\x1b[J" {
+	if got := out.String(); got != "正在比对目标: 已比对 1 / 共 3 个目录\n\x1b[1A\r\x1b[J" {
 		t.Errorf("终端输出 = %q", got)
 	}
 

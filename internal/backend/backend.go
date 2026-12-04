@@ -18,9 +18,9 @@ type Backend interface {
 	MkdirAll(ctx context.Context, remoteDir string) error
 	// Upload 把本地文件上传到 remotePath，覆盖同名文件。
 	Upload(ctx context.Context, localPath, remotePath string) error
-	// List 返回 remoteDir 下一层的文件，按文件名索引，不含子目录。
+	// List 返回 remoteDir 下一层的文件（按文件名索引）和子目录（按目录名索引，值为 true）。
 	// remoteDir 不存在时返回空的结果，不返回错误。
-	List(ctx context.Context, remoteDir string) (map[string]File, error)
+	List(ctx context.Context, remoteDir string) (files map[string]File, subdirs map[string]bool, err error)
 }
 
 // Kind 是后端错误的分类，决定引擎如何处置失败的文件。
