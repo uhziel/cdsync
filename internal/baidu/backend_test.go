@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -62,6 +63,54 @@ func TestBackend_UploadOverwritesWithRtype3(t *testing.T) {
 	for _, want := range []string{"precreate /apps/cdsync/sub/a.txt rtype=3", "upload /apps/cdsync/sub/a.txt rtype= isdir= uploadid=u1", "create /apps/cdsync/sub/a.txt rtype=3"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("上传请求里缺少 %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestBackend_UploadEmptyFile(t *testing.T) {
+	var forms []url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		forms = append(forms, r.Form)
+		if r.URL.Query().Get("method") == "precreate" {
+			w.Write([]byte(`{"errno":0,"uploadid":"u1","block_list":[],"return_type":1}`))
+			return
+		}
+		w.Write([]byte(`{"errno":0,"fs_id":1,"path":"/x"}`))
+	}))
+	t.Cleanup(srv.Close)
+	client := api.NewClient(api.WithBaseURL(srv.URL), api.WithAccessToken("t"))
+	b := NewBackend(&Session{Scene: scene.New(client)})
+	local := filepath.Join(t.TempDir(), "empty.txt")
+	if err := os.WriteFile(local, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.Upload(t.Context(), local, "/apps/cdsync/empty.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if len(forms) != 2 {
+		t.Fatalf("请求 %d 次，want 2（Precreate + CreateFile）: %v", len(forms), forms)
+	}
+	if forms[0].Get("method") != "precreate" || forms[1].Get("method") != "create" {
+		t.Fatalf("请求方法: %s, %s", forms[0].Get("method"), forms[1].Get("method"))
+	}
+	const emptyMD5 = "d41d8cd98f00b204e9800998ecf8427e"
+	for _, form := range forms {
+		if got := form.Get("block_list"); got != `["`+emptyMD5+`"]` {
+			t.Errorf("block_list = %s, want [%s]", got, emptyMD5)
+		}
+		if form.Get("size") != "0" {
+			t.Errorf("size = %s, want 0", form.Get("size"))
+		}
+		if form.Get("rtype") != "3" {
+			t.Errorf("rtype = %s, want 3", form.Get("rtype"))
+		}
+		if form.Get("local_mtime") == "" {
+			t.Error("local_mtime = 空")
+		}
+		if form.Get("path") != "/apps/cdsync/empty.txt" {
+			t.Errorf("path = %s", form.Get("path"))
 		}
 	}
 }

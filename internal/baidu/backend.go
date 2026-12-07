@@ -2,7 +2,10 @@ package baidu
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 
@@ -127,12 +130,53 @@ func (b *Backend) listPage(ctx context.Context, dir string, start int) ([]*api.L
 }
 
 func (b *Backend) Upload(ctx context.Context, localPath, remotePath string) error {
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
+		return b.uploadEmpty(ctx, remotePath, info.ModTime().Unix())
+	}
 	// rtype=3 表示覆盖同名文件。SDK 注释对 rtype 的说明与开放平台文档不一致，以文档为准。
 	rtype := 3
-	_, err := b.scene.UploadFile(ctx, &scene.UploadFileParams{
+	_, err = b.scene.UploadFile(ctx, &scene.UploadFileParams{
 		LocalPath:  localPath,
 		RemotePath: remotePath,
 		RType:      &rtype,
+	})
+	if err != nil {
+		return classify(err)
+	}
+	return nil
+}
+
+// uploadEmpty 上传 0 字节文件。SDK 的 UploadFile 走不通：空文件算不出分片，
+// 而 Precreate 要求 block_list 至少有一项。百度约定 0 字节文件用空内容的 MD5
+// 作为唯一分片，服务端会直接秒传。
+func (b *Backend) uploadEmpty(ctx context.Context, remotePath string, mtime int64) error {
+	empty := md5.Sum(nil)
+	blockList := []string{hex.EncodeToString(empty[:])}
+	client := b.scene.Client()
+	resp, err := client.Upload.Precreate(ctx, &api.PrecreateParams{
+		Path:       remotePath,
+		Size:       0,
+		LocalMtime: &mtime,
+		BlockList:  blockList,
+		RType:      new(3),
+	})
+	if err != nil {
+		return classify(err)
+	}
+	if resp.ReturnType == 2 {
+		return nil
+	}
+	_, err = client.Upload.CreateFile(ctx, &api.CreateFileParams{
+		Path:       remotePath,
+		Size:       0,
+		LocalMtime: &mtime,
+		UploadID:   resp.UploadID,
+		BlockList:  blockList,
+		RType:      new(3),
 	})
 	if err != nil {
 		return classify(err)

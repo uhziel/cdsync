@@ -251,6 +251,23 @@ func TestEndToEnd(t *testing.T) {
 	})
 }
 
+func TestEndToEndEmptyFile(t *testing.T) {
+	e := newE2E(t, map[string]string{"empty.txt": ""})
+	if code, out := e.run(t.Context(), "login"); code != exitOK {
+		t.Fatalf("login: %d %s", code, out)
+	}
+
+	code, out := e.copy()
+	e.assert(code, out, exitOK, "上传 1 个 (0 B)", "未变化 0 个", "失败 0 个")
+	if f := e.srv.uploaded["/apps/cdsync/empty.txt"]; f.size != "0" || f.mtime != "1700000000" {
+		t.Errorf("empty.txt 上传时的样子: %+v", f)
+	}
+
+	// 二次复制时，目标上的 0 字节文件应该被认作未变化。
+	code, out = e.copy()
+	e.assert(code, out, exitOK, "上传 0 个", "未变化 1 个")
+}
+
 func TestEndToEndMaxSize(t *testing.T) {
 	e := newE2E(t, map[string]string{"small.txt": "12345", "big.bin": "123456"})
 	if code, out := e.run(t.Context(), "login"); code != exitOK {
