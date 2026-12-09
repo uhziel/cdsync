@@ -63,3 +63,18 @@ go vet ./...
 测试不打真实网络。`internal/cli/e2e_test.go` 里的 `fakeBaidu` 用 `httptest` 模拟 OAuth 和设备码轮询、`uinfo`、`quota`、`list`、`precreate`，再通过 `baidu.SetTestEndpoints` 注入；它记下每个文件上传时的 size 和 `local_mtime`，`listing` 据此返回目标上的文件。`newE2E` 还会把 `CDSYNC_CONFIG_DIR` 指到临时目录。端到端测试直接调用 `Main`、断言退出码和输出片段，覆盖登录、dry-run、复制、二次复制跳过未变化、目标上被删的文件再传、列举失败退出码、失败退出码等场景。引擎测试在 `engine_test.go` 里用假的 `backend.Backend` 覆盖限流、超限、列举失败、文件在复制中变化等情况。
 
 新增行为优先在既有 e2e 场景上补 `t.Run` 子测试，而不是另建一套脚手架。
+
+## Agent skills
+
+### Issue tracker
+
+Issue 放在本仓库的 GitHub Issues，通过 `gh` CLI 操作。详见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+五个规范 triage 角色对应同名标签：`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`。详见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+单上下文布局：根目录 `GLOSSARY.md` 与 `docs/adr/`。详见 `docs/agents/domain.md`。
+
