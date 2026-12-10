@@ -9,19 +9,22 @@ import (
 
 func TestParseFlags(t *testing.T) {
 	fl, err := parseFlags(
-		[]string{"copy", "~/Documents", "bd:backups", "--transfers", "4", "--dry-run", "--include", "*.jpg", "--include=*.png", "--exclude", "*.tmp"},
-		[]string{"transfers", "include", "exclude"}, []string{"dry-run"})
+		[]string{"copy", "~/Documents", "bd:backups", "--transfers", "4", "--checkers", "16", "--dry-run", "--include", "*.jpg", "--include=*.png", "--exclude", "*.tmp"},
+		[]string{"transfers", "checkers", "include", "exclude"}, []string{"dry-run"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"copy", "~/Documents", "bd:backups"}; !reflect.DeepEqual(fl.args, want) {
 		t.Errorf("args = %v, want %v", fl.args, want)
 	}
-	if want := map[string][]string{"transfers": {"4"}, "include": {"*.jpg", "*.png"}, "exclude": {"*.tmp"}}; !reflect.DeepEqual(fl.values, want) {
+	if want := map[string][]string{"transfers": {"4"}, "checkers": {"16"}, "include": {"*.jpg", "*.png"}, "exclude": {"*.tmp"}}; !reflect.DeepEqual(fl.values, want) {
 		t.Errorf("values = %v, want %v", fl.values, want)
 	}
 	if fl.last("transfers") != "4" {
 		t.Errorf("last = %q", fl.last("transfers"))
+	}
+	if fl.last("checkers") != "16" {
+		t.Errorf("checkers = %q", fl.last("checkers"))
 	}
 	if !fl.bools["dry-run"] {
 		t.Errorf("bools = %v", fl.bools)
@@ -66,6 +69,7 @@ func TestParseFlags_ShortBoolFlag(t *testing.T) {
 func TestParseFlags_Errors(t *testing.T) {
 	for _, args := range [][]string{
 		{"--transfers"},
+		{"--checkers"},
 		{"--dry-run=yes"},
 		{"--nope"},
 		{"copy", "--progress"}, // 已去除的选项
@@ -122,6 +126,10 @@ func TestMain_ExitCodesAndMessages(t *testing.T) {
 		{[]string{"copy", src, "bd:", "--transfers", "9"}, "--transfers"},
 		{[]string{"copy", src, "bd:", "--transfers", "0"}, "--transfers"},
 		{[]string{"copy", src, "bd:", "--transfers", "x"}, "--transfers"},
+		{[]string{"copy", src, "bd:", "--checkers", "0"}, "--checkers"},
+		{[]string{"copy", src, "bd:", "--checkers", "33"}, "--checkers"},
+		{[]string{"copy", src, "bd:", "--checkers", "x"}, "--checkers"},
+		{[]string{"copy", src, "bd:", "--checkers="}, "--checkers 的值不能为空"},
 		{[]string{"copy", src, "/tmp"}, "bd:"},
 		{[]string{"copy", src, "bd:../x"}, ".."},
 		{[]string{"copy", src, "bd:a", "bd:b"}, "用法"},
@@ -132,6 +140,14 @@ func TestMain_ExitCodesAndMessages(t *testing.T) {
 		code, out := run(c.args...)
 		if code != exitCannotStart || !strings.Contains(out, c.want) {
 			t.Errorf("%v: code %d, out %q; want 包含 %q", c.args, code, out, c.want)
+		}
+	}
+
+	// 边界值合法：不能报 --checkers 的错误（没有令牌，会停在登录提示）。
+	for _, v := range []string{"1", "32"} {
+		code, out := run("copy", src, "bd:", "--checkers", v, "--dry-run")
+		if code != exitCannotStart || strings.Contains(out, "--checkers") {
+			t.Errorf("--checkers %s: code %d, out %q", v, code, out)
 		}
 	}
 }

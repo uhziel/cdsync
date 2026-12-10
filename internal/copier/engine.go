@@ -30,6 +30,7 @@ var ErrListFailed = errors.New("无法比对目标，没有上传任何文件")
 // Options 是一次复制的参数。
 type Options struct {
 	Transfers int
+	Checkers  int // 并发比对目标目录数
 	DryRun    bool
 	Filter    *Filter
 	Out       io.Writer // 进度和 dry-run 输出
@@ -128,7 +129,7 @@ func buildTree(remoteBase string, dirs []string) (root *dirNode, nodes []*dirNod
 // 确实存在的子目录。不列的目录，它的子目录原样交给下一层。
 // 上级目录列举过了却没有某个子目录，它就不存在、是空的，连同它之下的目录都不用比对。
 // 任何一个目录列举失败就用 cancel 带上原因取消 lctx，返回 nil。
-func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.Backend, g *gate, transfers int, ls *listing, level []*dirNode) []*dirNode {
+func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.Backend, g *gate, checkers int, ls *listing, level []*dirNode) []*dirNode {
 	var toList []*dirNode
 	for _, n := range level {
 		if n.worth() {
@@ -137,7 +138,7 @@ func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.
 	}
 	pending := make(chan *dirNode)
 	var wg sync.WaitGroup
-	for range min(transfers, len(toList)) {
+	for range min(checkers, len(toList)) {
 		wg.Go(func() {
 			for n := range pending {
 				files, subdirs, err := listDir(lctx, be, g, n.dir)
@@ -251,6 +252,7 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 		// dry-run 由单个协程顺序打印，保证输出不交错。
 		opt.Transfers = 1
 	}
+	opt.Checkers = max(1, opt.Checkers)
 	c := &counter{}
 	g := &gate{}
 	var total atomic.Int64
@@ -349,7 +351,7 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	lctx, cancel := context.WithCancelCause(ctx)
 	level := []*dirNode{root}
 	for len(level) > 0 && lctx.Err() == nil {
-		level = listLevel(lctx, cancel, be, g, opt.Transfers, ls, level)
+		level = listLevel(lctx, cancel, be, g, opt.Checkers, ls, level)
 	}
 	if opt.DryRun {
 		d.hideListing()

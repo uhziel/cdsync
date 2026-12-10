@@ -38,7 +38,7 @@ cdsync login
 
 # 参照 https://rclone.org/commands/rclone_copy/
 cdsync copy ~/Documents bd:
-cdsync copy ~/Documents bd:backups --transfers 4
+cdsync copy ~/Documents bd:backups --transfers 4 --checkers 16
 cdsync copy ~/Documents bd: --dry-run
 cdsync copy ~/Photos bd: --include "*.jpg" --include "*.heic" --exclude "*.tmp"
 cdsync copy ~/Movies bd: --max-size 4G
@@ -49,7 +49,7 @@ cdsync ls bd: -l
 cdsync logout
 ```
 
-`copy` 的源必须是目录。`--transfers` 是并发上传数，默认 3，取值 1–8。
+`copy` 的源必须是目录。`--transfers` 是并发上传数，默认 3，取值 1–8；`--checkers` 是并发比对目标目录数，默认 8，取值 1–32。
 
 `copy` 总会显示进度，不需要额外选项。每个文件复制完记一行（路径、大小、用时、速度；跳过和失败的也记一行），底部就地刷新进度区（已传输 / 总量、文件数、用时、速度，以及正在复制的文件），结束时留一行结算。输出不是终端时不刷新进度区，只保留逐文件的行和结算行。
 

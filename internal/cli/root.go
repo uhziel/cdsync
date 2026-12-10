@@ -33,6 +33,7 @@ const usageText = `cdsync 把本地目录复制到百度网盘，从不删除网
   cdsync --version
 
 copy 总会显示进度，不需要额外选项。copy 的选项:
+  --checkers N       并发比对目标目录数，默认 8，取值 1-32
   --transfers N      并发上传数，默认 3，取值 1-8
   --include 规则     只复制匹配的文件；可重复，规则语法同 rclone
   --exclude 规则     不复制匹配的文件；可重复，先检查 include 再检查 exclude

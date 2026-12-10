@@ -311,3 +311,20 @@ func TestEndToEndMaxSize(t *testing.T) {
 		e.assert(code, out, exitCannotStart, "--max-size 的值不能为空")
 	})
 }
+
+func TestEndToEndCheckers(t *testing.T) {
+	e := newE2E(t, map[string]string{"a.txt": "hello", "sub/b.txt": "world"})
+	if code, out := e.run(t.Context(), "login"); code != exitOK {
+		t.Fatalf("login: %d %s", code, out)
+	}
+
+	t.Run("help mentions checkers", func(t *testing.T) {
+		code, out := e.run(t.Context(), "--help")
+		e.assert(code, out, exitOK, "--checkers N", "并发比对目标目录数，默认 8，取值 1-32")
+	})
+
+	t.Run("copy with checkers", func(t *testing.T) {
+		code, out := e.copy("--checkers", "4")
+		e.assert(code, out, exitOK, "上传 2 个 (10 B)", "未变化 0 个", "失败 0 个")
+	})
+}

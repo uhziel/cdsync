@@ -18,13 +18,17 @@ const (
 	minTransfers     = 1
 	maxTransfers     = 8
 
+	defaultCheckers = 8
+	minCheckers     = 1
+	maxCheckers     = 32
+
 	// maxFailureLines 是结算时最多列出多少个失败的文件。
 	maxFailureLines = 50
 )
 
 func copyCmd(ctx context.Context, args []string, stderr io.Writer) int {
 	const usage = "用法: cdsync copy <源目录> bd:[子路径] [选项]"
-	fl, err := parseFlags(args, []string{"transfers", "include", "exclude", "max-size"}, []string{"dry-run"})
+	fl, err := parseFlags(args, []string{"transfers", "checkers", "include", "exclude", "max-size"}, []string{"dry-run"})
 	if err != nil {
 		return cannotStart(stderr, err)
 	}
@@ -39,6 +43,17 @@ func copyCmd(ctx context.Context, args []string, stderr io.Writer) int {
 			return cannotStart(stderr, fmt.Errorf("--transfers 必须是 %d 到 %d 之间的整数", minTransfers, maxTransfers))
 		}
 		transfers = n
+	}
+	checkers := defaultCheckers
+	if v := fl.last("checkers"); fl.has("checkers") {
+		if v == "" {
+			return cannotStart(stderr, errors.New("--checkers 的值不能为空"))
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n < minCheckers || n > maxCheckers {
+			return cannotStart(stderr, fmt.Errorf("--checkers 必须是 %d 到 %d 之间的整数", minCheckers, maxCheckers))
+		}
+		checkers = n
 	}
 	maxSize := fl.last("max-size")
 	if fl.has("max-size") && maxSize == "" {
@@ -65,6 +80,7 @@ func copyCmd(ctx context.Context, args []string, stderr io.Writer) int {
 	dryRun := fl.bools["dry-run"]
 	st, err := copier.Run(ctx, baidu.NewBackend(sess), src, dest.Path(), copier.Options{
 		Transfers: transfers,
+		Checkers:  checkers,
 		DryRun:    dryRun,
 		Filter:    filter,
 		Out:       stderr,

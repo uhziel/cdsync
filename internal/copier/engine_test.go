@@ -3,6 +3,7 @@ package copier
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -752,5 +753,102 @@ func TestRun_ProgressWithoutFlag(t *testing.T) {
 	fx.mustRun(t, Options{DryRun: true, Out: &out})
 	if strings.Contains(out.String(), "传输") {
 		t.Errorf("dry-run 不应该有进度行: %q", out.String())
+	}
+}
+
+// blockingBackend 让每次 List 进入后停在 release 上，用来观测列举的并发峰值。
+type blockingBackend struct {
+	mu      sync.Mutex
+	cur     int
+	peak    int
+	want    int
+	reached chan struct{}
+	once    sync.Once
+	release chan struct{}
+	subdirs map[string]bool
+}
+
+func newBlockingBackend(want int, subdirs map[string]bool) *blockingBackend {
+	return &blockingBackend{want: want, reached: make(chan struct{}), release: make(chan struct{}), subdirs: subdirs}
+}
+
+func (b *blockingBackend) MkdirAll(context.Context, string) error       { return nil }
+func (b *blockingBackend) Upload(context.Context, string, string) error { return nil }
+
+func (b *blockingBackend) List(ctx context.Context, dir string) (map[string]backend.File, map[string]bool, error) {
+	b.mu.Lock()
+	b.cur++
+	if b.cur > b.peak {
+		b.peak = b.cur
+	}
+	if b.cur >= b.want {
+		b.once.Do(func() { close(b.reached) })
+	}
+	b.mu.Unlock()
+
+	// 第一层只有应用目录，放行它，才能在第二层观测到并发。
+	if dir != remoteBase {
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+		}
+	}
+
+	b.mu.Lock()
+	b.cur--
+	b.mu.Unlock()
+	if dir == remoteBase {
+		return nil, b.subdirs, nil
+	}
+	return nil, nil, nil
+}
+
+func (b *blockingBackend) peakValue() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.peak
+}
+
+func TestRun_CheckersLimitsListingConcurrency(t *testing.T) {
+	const count = 6
+	src := t.TempDir()
+	subdirs := map[string]bool{}
+	for i := range count {
+		name := fmt.Sprintf("d%d/f.txt", i)
+		write(t, filepath.Join(src, filepath.FromSlash(name)), "x", time.Unix(1_700_000_000, 0))
+		subdirs[fmt.Sprintf("d%d", i)] = true
+	}
+
+	for _, tc := range []struct {
+		name     string
+		checkers int
+		want     int
+		dryRun   bool
+	}{
+		{"两个检查器", 2, 2, false},
+		{"八个检查器", 8, count, false},
+		{"dry-run 也受检查器限制", 3, 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newBlockingBackend(tc.want, subdirs)
+			ctx := t.Context()
+			done := make(chan error, 1)
+			go func() {
+				_, err := Run(ctx, be, src, remoteBase, Options{Checkers: tc.checkers, DryRun: tc.dryRun, Out: new(strings.Builder)})
+				done <- err
+			}()
+			select {
+			case <-be.reached:
+			case <-time.After(5 * time.Second):
+				t.Fatal("没有达到预期的列举并发数")
+			}
+			if got := be.peakValue(); got != tc.want {
+				t.Errorf("列举并发峰值 = %d, want %d", got, tc.want)
+			}
+			close(be.release)
+			if err := <-done; err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+		})
 	}
 }
