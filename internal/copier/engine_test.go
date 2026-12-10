@@ -495,6 +495,9 @@ func TestRun_InterruptedKeepsCompletedProgress(t *testing.T) {
 	if _, ok := fx.be.get("/apps/cdsync/a.txt"); !ok {
 		t.Error("中断前已成功的文件应该在目标上")
 	}
+	if st.Timing != nil {
+		t.Error("中断的运行没有跑完，不该给出耗时")
+	}
 }
 
 func TestRun_InterruptedListingUploadsNothing(t *testing.T) {

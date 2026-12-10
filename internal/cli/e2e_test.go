@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -130,6 +131,45 @@ func (e *e2e) assert(code int, out string, wantCode int, wants ...string) {
 	}
 }
 
+// timingLine 返回输出里的耗时行。耗时的数值不参加断言。
+func timingLine(t *testing.T, out string) string {
+	t.Helper()
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(line, "耗时: ") {
+			return line
+		}
+	}
+	t.Fatalf("输出里没有耗时行:\n%s", out)
+	return ""
+}
+
+// assertSegments 断言耗时行恰好由 want 这些段按顺序组成，没有别的段。
+func assertSegments(t *testing.T, line string, want ...string) {
+	t.Helper()
+	segs := strings.Split(strings.TrimPrefix(line, "耗时: "), "，")
+	if len(segs) != len(want) {
+		t.Fatalf("耗时行有 %d 段，want %d: %s", len(segs), len(want), line)
+	}
+	for i, seg := range segs {
+		if !strings.HasPrefix(seg, want[i]+" ") {
+			t.Errorf("耗时行第 %d 段是 %q，应以 %q 开头: %s", i+1, seg, want[i], line)
+		}
+	}
+}
+
+func assertTiming(t *testing.T, out string, want ...string) {
+	t.Helper()
+	assertSegments(t, timingLine(t, out), want...)
+}
+
+// assertListed 断言耗时行里写出的列举的目录数。
+func assertListed(t *testing.T, out string, want int) {
+	t.Helper()
+	if s := fmt.Sprintf("（列举 %d 个目录）", want); !strings.Contains(timingLine(t, out), s) {
+		t.Errorf("耗时行里缺少 %q", s)
+	}
+}
+
 func TestEndToEnd(t *testing.T) {
 	e := newE2E(t, map[string]string{"a.txt": "hello", "sub/b.txt": "world"})
 
@@ -160,6 +200,8 @@ func TestEndToEnd(t *testing.T) {
 		if got := strings.Join(e.srv.lists, ","); got != "/apps/cdsync" {
 			t.Errorf("目标为空时列举的目录: %s", got)
 		}
+		// dry-run 没有上传，也就没有上传的耗时。
+		assertTiming(t, out, "扫描源", "比对目标", "共")
 	})
 
 	t.Run("copy", func(t *testing.T) {
@@ -172,6 +214,9 @@ func TestEndToEnd(t *testing.T) {
 		if b := e.srv.uploaded["/apps/cdsync/sub/b.txt"]; b.size != "5" || b.mtime != "1700000000" {
 			t.Errorf("sub/b.txt 上传时的样子: %+v", b)
 		}
+		// 目标是空的：只列举了应用目录。
+		assertTiming(t, out, "扫描源", "比对目标", "上传", "共")
+		assertListed(t, out, 1)
 	})
 
 	t.Run("second copy skips unchanged", func(t *testing.T) {
@@ -182,6 +227,9 @@ func TestEndToEnd(t *testing.T) {
 		if got := strings.Join(e.srv.lists, ","); got != "/apps/cdsync,/apps/cdsync/sub" {
 			t.Errorf("目标上都有时列举的目录: %s", got)
 		}
+		// 没有文件要上传，上传一段仍然打印。
+		assertTiming(t, out, "扫描源", "比对目标", "上传", "共")
+		assertListed(t, out, 2)
 	})
 
 	t.Run("file removed on target is uploaded again", func(t *testing.T) {
@@ -202,6 +250,9 @@ func TestEndToEnd(t *testing.T) {
 		if strings.Contains(out, "复制完成") {
 			t.Errorf("没有开始复制，不该打印结算: %s", out)
 		}
+		if strings.Contains(out, "耗时:") {
+			t.Errorf("没有开始复制，不该打印耗时行: %s", out)
+		}
 		if _, ok := e.srv.uploaded["/apps/cdsync/new.txt"]; ok {
 			t.Error("列举失败时不应该上传任何文件")
 		}
@@ -212,6 +263,9 @@ func TestEndToEnd(t *testing.T) {
 		defer func() { e.srv.listFail = "" }()
 		code, out := e.copy("--dry-run")
 		e.assert(code, out, exitCannotStart, "无法比对目标")
+		if strings.Contains(out, "耗时:") {
+			t.Errorf("没有开始复制，不该打印耗时行: %s", out)
+		}
 		if strings.Contains(out, "DRY-RUN: 将上传") {
 			t.Errorf("列举失败时不该列出要传的文件: %s", out)
 		}
@@ -241,6 +295,7 @@ func TestEndToEnd(t *testing.T) {
 		write(t, filepath.Join(e.src, "fail.txt"), "x", time.Unix(1_700_000_000, 0))
 		code, out := e.copy()
 		e.assert(code, out, exitFailed, "以下 1 个文件复制失败", "fail.txt:", "失败 1 个")
+		assertTiming(t, out, "扫描源", "比对目标", "上传", "共")
 	})
 
 	t.Run("logout", func(t *testing.T) {

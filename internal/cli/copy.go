@@ -109,6 +109,9 @@ func copyCmd(ctx context.Context, args []string, stderr io.Writer) int {
 		return exitCannotStart
 	}
 	printSummary(stderr, st, dryRun)
+	if st.Timing != nil {
+		fmt.Fprintln(stderr, st.Timing.Line(dryRun))
+	}
 	if err != nil || st.Failed+st.Skipped > 0 {
 		return exitFailed
 	}

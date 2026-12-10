@@ -47,6 +47,18 @@ type Stats struct {
 	Filtered       int64    // 被过滤的文件、符号链接、整棵被剪掉的目录，以及超过大小规则的文件
 	FilteredBySize int64    // 其中被大小规则过滤的文件数，已计入 Filtered
 	Failures       []string // 每个失败文件的说明
+
+	// Timing 是各阶段的耗时，只在引擎跑到上传结束时给出；扫描源失败、比对目标失败或被中断时为 nil。
+	Timing *Timing
+}
+
+// Timing 是一次复制里各阶段的耗时。打开登录状态发生在引擎之前，不计时。
+type Timing struct {
+	Scan    time.Duration // 扫描源，从引擎开始运行时起算
+	Compare time.Duration // 比对目标，从开始列举目标起算，包含纯本地的变化判断
+	Upload  time.Duration // 上传，从开始投递第一个文件起算到最后一个文件结束
+	Total   time.Duration // 引擎运行的全程
+	Listed  int           // 实际向网盘发起过列举的目录数
 }
 
 type task struct {
@@ -62,6 +74,7 @@ type listing struct {
 	active atomic.Bool
 	done   atomic.Int64 // 已有结论的目录：列过的，或由上级目录断定为空的
 	total  atomic.Int64
+	listed atomic.Int64 // 实际向网盘发起过列举的目录数，重试和翻页不重复计
 }
 
 func (l *listing) line() string {
@@ -141,7 +154,7 @@ func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.
 	for range min(checkers, len(toList)) {
 		wg.Go(func() {
 			for n := range pending {
-				files, subdirs, err := listDir(lctx, be, g, n.dir)
+				files, subdirs, err := listDir(lctx, be, g, ls, n.dir)
 				if err != nil {
 					cancel(fmt.Errorf("%s: %w", n.dir, err))
 					return
@@ -253,6 +266,7 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 		opt.Transfers = 1
 	}
 	opt.Checkers = max(1, opt.Checkers)
+	start := time.Now()
 	c := &counter{}
 	g := &gate{}
 	var total atomic.Int64
@@ -338,6 +352,8 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 		}
 	}
 
+	scanDone := time.Now()
+
 	// 2. 列举目标。部分结果不可信，所以任何一个目录失败都整次作废。
 	// 按层级列举：上级目录列举过了，它没有的子目录必然是空的，不必再去问。
 	// 目标上还没有这些目录时，列一次应用目录就够了。
@@ -381,7 +397,10 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	}
 	c.add(func(s *Stats) { s.Unchanged += unchanged })
 
+	compareDone := time.Now()
+
 	// 4. 上传。
+	uploadStart := time.Now()
 	tasks := make(chan task, opt.Transfers*4)
 	var wg sync.WaitGroup
 	for range opt.Transfers {
@@ -400,8 +419,18 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	}
 	close(tasks)
 	wg.Wait()
+	tm := &Timing{
+		Scan:    scanDone.Sub(start),
+		Compare: compareDone.Sub(scanDone),
+		Upload:  time.Since(uploadStart),
+		Total:   time.Since(start),
+		Listed:  int(ls.listed.Load()),
+	}
 	finish()
 	st := c.snapshot()
+	if ctx.Err() == nil {
+		st.Timing = tm
+	}
 	return &st, nil
 }
 
@@ -439,7 +468,9 @@ func worker(ctx context.Context, be backend.Backend, tasks <-chan task, remoteBa
 }
 
 // listDir 列举 dir，被限流时暂停后重试。
-func listDir(ctx context.Context, be backend.Backend, g *gate, dir string) (map[string]backend.File, map[string]bool, error) {
+func listDir(ctx context.Context, be backend.Backend, g *gate, ls *listing, dir string) (map[string]backend.File, map[string]bool, error) {
+	// 一个目录只在这里计一次：被限流后的重试不经过这里，翻页在后端里。
+	ls.listed.Add(1)
 	for attempt := 0; ; attempt++ {
 		if err := g.wait(ctx); err != nil {
 			return nil, nil, err

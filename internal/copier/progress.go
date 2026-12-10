@@ -3,6 +3,7 @@ package copier
 import (
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -212,6 +213,18 @@ func reportProgress(stop <-chan struct{}, finished chan<- struct{}, d *display, 
 			d.refresh()
 		}
 	}
+}
+
+// Line 把各阶段的耗时写成一行；dry-run 没有上传一段。
+func (t Timing) Line(dryRun bool) string {
+	segs := []string{
+		"扫描源 " + formatDuration(t.Scan),
+		fmt.Sprintf("比对目标 %s（列举 %d 个目录）", formatDuration(t.Compare), t.Listed),
+	}
+	if !dryRun {
+		segs = append(segs, "上传 "+formatDuration(t.Upload))
+	}
+	return "耗时: " + strings.Join(append(segs, "共 "+formatDuration(t.Total)), "，")
 }
 
 // formatDuration 用中文写时长：不到一分钟保留一位小数，便于看出很短的运行。
