@@ -103,29 +103,38 @@ func (d *display) showListing(line string) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.draw(line)
+	// 这一行就是此时的进度区：有别的行写到屏幕上之后，它要跟着重画。
+	d.redraw = func() { d.draw(line) }
+	d.redraw()
 }
 
-// hideListing 擦掉 showListing 画出的那一行。
+// hideListing 擦掉 showListing 画出的那一行，之后不再重画它。
 func (d *display) hideListing() {
 	if !d.live {
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.redraw = nil
 	d.erase()
 }
 
-// show 写出一个文件的复制结果。终端里这一行留在屏幕上，进度区擦掉后画到它下面。
+// show 写出一个文件的复制结果。
 func (d *display) show(st fileStatus) {
+	d.note(fileLine(st))
+}
+
+// note 写出一行留在屏幕上的文本。终端里先擦掉进度区，写出这一行，再重画进度区，
+// 所以它不会被进度区的刷新冲掉；输出不是终端时直接写出。
+func (d *display) note(line string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.live {
-		fmt.Fprintln(d.out, fileLine(st))
+		fmt.Fprintln(d.out, line)
 		return
 	}
 	d.erase()
-	fmt.Fprintln(d.out, fileLine(st))
+	fmt.Fprintln(d.out, line)
 	if d.redraw != nil {
 		d.redraw()
 	}
@@ -225,6 +234,14 @@ func (t Timing) Line(dryRun bool) string {
 		segs = append(segs, "上传 "+formatDuration(t.Upload))
 	}
 	return "耗时: " + strings.Join(append(segs, "共 "+formatDuration(t.Total)), "，")
+}
+
+// formatPause 写出限流后暂停的时长。暂停时长都是整秒，不到一分钟的整秒不带小数。
+func formatPause(d time.Duration) string {
+	if d%time.Second == 0 && d < time.Minute {
+		return fmt.Sprintf("%d 秒", d/time.Second)
+	}
+	return formatDuration(d)
 }
 
 // formatDuration 用中文写时长：不到一分钟保留一位小数，便于看出很短的运行。

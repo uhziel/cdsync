@@ -142,7 +142,7 @@ func buildTree(remoteBase string, dirs []string) (root *dirNode, nodes []*dirNod
 // 确实存在的子目录。不列的目录，它的子目录原样交给下一层。
 // 上级目录列举过了却没有某个子目录，它就不存在、是空的，连同它之下的目录都不用比对。
 // 任何一个目录列举失败就用 cancel 带上原因取消 lctx，返回 nil。
-func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.Backend, g *gate, checkers int, ls *listing, level []*dirNode) []*dirNode {
+func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.Backend, g *gate, checkers int, ls *listing, d *display, remoteBase string, level []*dirNode) []*dirNode {
 	var toList []*dirNode
 	for _, n := range level {
 		if n.worth() {
@@ -154,7 +154,7 @@ func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.
 	for range min(checkers, len(toList)) {
 		wg.Go(func() {
 			for n := range pending {
-				files, subdirs, err := listDir(lctx, be, g, ls, n.dir)
+				files, subdirs, err := listDir(lctx, be, g, ls, d, targetRel(remoteBase, n.dir), n.dir)
 				if err != nil {
 					cancel(fmt.Errorf("%s: %w", n.dir, err))
 					return
@@ -367,7 +367,7 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	lctx, cancel := context.WithCancelCause(ctx)
 	level := []*dirNode{root}
 	for len(level) > 0 && lctx.Err() == nil {
-		level = listLevel(lctx, cancel, be, g, opt.Checkers, ls, level)
+		level = listLevel(lctx, cancel, be, g, opt.Checkers, ls, d, remoteBase, level)
 	}
 	if opt.DryRun {
 		d.hideListing()
@@ -448,7 +448,7 @@ func worker(ctx context.Context, be backend.Backend, tasks <-chan task, remoteBa
 			continue
 		}
 		c.begin(t.rel, t.size)
-		err := copyOne(ctx, be, g, t, remoteBase)
+		err := copyOne(ctx, be, g, t, remoteBase, d)
 		st := c.end(t.rel, err)
 		switch {
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -467,8 +467,16 @@ func worker(ctx context.Context, be backend.Backend, tasks <-chan task, remoteBa
 	}
 }
 
-// listDir 列举 dir，被限流时暂停后重试。
-func listDir(ctx context.Context, be backend.Backend, g *gate, ls *listing, dir string) (map[string]backend.File, map[string]bool, error) {
+// targetRel 返回目标上的目录相对于目标目录的写法，目标目录本身写作 .。
+func targetRel(remoteBase, dir string) string {
+	if rel, ok := strings.CutPrefix(dir, remoteBase+"/"); ok {
+		return rel
+	}
+	return "."
+}
+
+// listDir 列举 dir，被限流时暂停后重试。rel 是 dir 相对于目标目录的写法，用在限流行里。
+func listDir(ctx context.Context, be backend.Backend, g *gate, ls *listing, d *display, rel, dir string) (map[string]backend.File, map[string]bool, error) {
 	// 一个目录只在这里计一次：被限流后的重试不经过这里，翻页在后端里。
 	ls.listed.Add(1)
 	for attempt := 0; ; attempt++ {
@@ -485,11 +493,19 @@ func listDir(ctx context.Context, be backend.Backend, g *gate, ls *listing, dir 
 		if backend.KindOf(err) != backend.KindRateLimited || attempt >= maxRateLimitRetries {
 			return nil, nil, err
 		}
-		g.pauseFor(rateLimitBackoff << attempt)
+		wait := rateLimitBackoff << attempt
+		d.note(rateLimitLine("比对", rel, wait))
+		g.pauseFor(wait)
 	}
 }
 
-func copyOne(ctx context.Context, be backend.Backend, g *gate, t task, remoteBase string) error {
+// rateLimitLine 写出一个请求被限流、即将暂停后重试的那一行。
+func rateLimitLine(kind, rel string, wait time.Duration) string {
+	return fmt.Sprintf("限流: %s %s，暂停 %s后重试", kind, rel, formatPause(wait))
+}
+
+// copyOne 上传 t，被限流时暂停后重试。确认目录和上传文件的请求都算作上传。
+func copyOne(ctx context.Context, be backend.Backend, g *gate, t task, remoteBase string, d *display) error {
 	remote := path.Join(remoteBase, t.rel)
 	for attempt := 0; ; attempt++ {
 		if err := g.wait(ctx); err != nil {
@@ -508,7 +524,9 @@ func copyOne(ctx context.Context, be backend.Backend, g *gate, t task, remoteBas
 		if backend.KindOf(err) != backend.KindRateLimited || attempt >= maxRateLimitRetries {
 			return err
 		}
-		g.pauseFor(rateLimitBackoff << attempt)
+		wait := rateLimitBackoff << attempt
+		d.note(rateLimitLine("上传", t.rel, wait))
+		g.pauseFor(wait)
 	}
 }
 
