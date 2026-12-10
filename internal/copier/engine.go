@@ -50,6 +50,21 @@ type Stats struct {
 
 	// Timing 是各阶段的耗时，只在引擎跑到上传结束时给出；扫描源失败、比对目标失败或被中断时为 nil。
 	Timing *Timing
+
+	// RateLimits 是被限流的汇总，与 Timing 同时给出；没有被限流过时为 nil。
+	RateLimits *RateLimits
+}
+
+// RateLimits 是一次复制里被限流的汇总，比对和上传分开计。
+type RateLimits struct {
+	Compare RateLimitTally
+	Upload  RateLimitTally
+}
+
+// RateLimitTally 是一类请求被限流的次数，和因此一起暂停的总时长。
+type RateLimitTally struct {
+	Count int           // 被限流并且重试了的请求数，每个被拒的请求计一次
+	Wait  time.Duration // 这些请求一起暂停的总时长，同一段暂停只计一次
 }
 
 // Timing 是一次复制里各阶段的耗时。打开登录状态发生在引擎之前，不计时。
@@ -223,10 +238,11 @@ func (c *counter) snapshot() Stats {
 	return c.st
 }
 
-// gate 让所有请求在限流后一起暂停。
+// gate 让所有请求在限流后一起暂停，并记下限流的次数和暂停了多久。
 type gate struct {
-	mu    sync.Mutex
-	until time.Time
+	mu     sync.Mutex
+	until  time.Time
+	limits RateLimits
 }
 
 func (g *gate) wait(ctx context.Context) error {
@@ -247,12 +263,39 @@ func (g *gate) wait(ctx context.Context) error {
 	}
 }
 
-func (g *gate) pauseFor(d time.Duration) {
+// pause 让所有请求从现在起暂停 d，已经有人在暂停中就顺延到更晚的时刻。
+// 这次限流记在 kind 名下；耽误的时间只算顺延出去的那一段，同一段暂停不按被暂停的请求数累加。
+func (g *gate) pause(kind reqKind, d time.Duration) {
 	g.mu.Lock()
-	if until := time.Now().Add(d); until.After(g.until) {
-		g.until = until
+	defer g.mu.Unlock()
+	t := &g.limits.Compare
+	if kind == uploadReq {
+		t = &g.limits.Upload
 	}
-	g.mu.Unlock()
+	t.Count++
+	now := time.Now()
+	until := now.Add(d)
+	if !until.After(g.until) {
+		return
+	}
+	// 已经有人在暂停中：只有超出原来暂停结束时刻的部分才是这次耽误的时间。
+	start := now
+	if g.until.After(start) {
+		start = g.until
+	}
+	t.Wait += until.Sub(start)
+	g.until = until
+}
+
+// limited 返回这次的限流汇总；没有被限流过时为 nil。
+func (g *gate) limited() *RateLimits {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.limits == (RateLimits{}) {
+		return nil
+	}
+	limits := g.limits
+	return &limits
 }
 
 // Run 扫描 src，把变化的文件上传到 remoteBase 之下。
@@ -431,6 +474,7 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	st := c.snapshot()
 	if ctx.Err() == nil {
 		st.Timing = tm
+		st.RateLimits = g.limited()
 	}
 	return &st, nil
 }
@@ -495,13 +539,21 @@ func listDir(ctx context.Context, be backend.Backend, g *gate, ls *listing, d *d
 			return nil, nil, err
 		}
 		wait := rateLimitBackoff << attempt
-		d.note(rateLimitLine("比对", rel, wait))
-		g.pauseFor(wait)
+		d.note(rateLimitLine(compareReq, rel, wait))
+		g.pause(compareReq, wait)
 	}
 }
 
+// reqKind 是会被限流的请求的种类，值就是它在限流行和汇总行里的叫法。
+type reqKind string
+
+const (
+	compareReq reqKind = "比对"
+	uploadReq  reqKind = "上传"
+)
+
 // rateLimitLine 写出一个请求被限流、即将暂停后重试的那一行。
-func rateLimitLine(kind, rel string, wait time.Duration) string {
+func rateLimitLine(kind reqKind, rel string, wait time.Duration) string {
 	return fmt.Sprintf("限流: %s %s，暂停 %s后重试", kind, rel, formatPause(wait))
 }
 
@@ -526,8 +578,8 @@ func copyOne(ctx context.Context, be backend.Backend, g *gate, t task, remoteBas
 			return err
 		}
 		wait := rateLimitBackoff << attempt
-		d.note(rateLimitLine("上传", t.rel, wait))
-		g.pauseFor(wait)
+		d.note(rateLimitLine(uploadReq, t.rel, wait))
+		g.pause(uploadReq, wait)
 	}
 }
 

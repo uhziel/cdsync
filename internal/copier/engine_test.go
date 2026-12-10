@@ -484,6 +484,9 @@ func TestRun_ListRateLimitIsReported(t *testing.T) {
 			} else if err != nil || st.Uploaded != 0 {
 				t.Fatalf("文件都没有变化: %+v, %v", st, err)
 			}
+			if tc.abort && st.RateLimits != nil {
+				t.Errorf("整次运行作废，不该给出限流汇总: %+v", st.RateLimits)
+			}
 			if got := rateLimitLines(t, out.String()); !slices.Equal(got, tc.want) {
 				t.Errorf("限流行 = %q, want %q", got, tc.want)
 			}
@@ -582,6 +585,89 @@ func TestRun_UploadRateLimitIsReported(t *testing.T) {
 				t.Errorf("限流行 = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRun_RateLimitSummarySeparatesCompareAndUpload(t *testing.T) {
+	const backoff = 100 * time.Millisecond
+	setBackoff(t, backoff)
+	// 先让目标上有了 sub，应用目录才会被列举，并且它要列一次。
+	fx := newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "b"})
+	fx.mustRun(t, Options{})
+	fx.resetCalls()
+	fx.be.listErrs[remoteBase] = []error{rateLimited()}
+	fx.be.remove("/apps/cdsync/a.txt")
+	fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited(), rateLimited()}
+
+	st := fx.mustRun(t, Options{Transfers: 1})
+	if st.RateLimits == nil {
+		t.Fatalf("被限流过，应该给出限流汇总: %+v", st)
+	}
+	if st.RateLimits.Compare.Count != 1 || st.RateLimits.Upload.Count != 2 {
+		t.Errorf("次数 = %+v, want 比对 1 次、上传 2 次", *st.RateLimits)
+	}
+	compare, upload := st.RateLimits.Compare.Wait, st.RateLimits.Upload.Wait
+	// 比对只暂停了一次，至少等了一个暂停时长；上传暂停了两次，第二次翻倍，等得比比对的两倍还久。
+	if compare < backoff {
+		t.Errorf("比对的等待 %v 不到一个暂停时长 %v", compare, backoff)
+	}
+	if upload <= 2*compare {
+		t.Errorf("上传的等待 %v 该明显多于比对 %v 的两倍", upload, compare)
+	}
+}
+
+func TestRun_RateLimitSummaryOmitted(t *testing.T) {
+	shortBackoff(t)
+
+	t.Run("没有被限流", func(t *testing.T) {
+		fx := newFixture(t, map[string]string{"a.txt": "a"})
+		if st := fx.mustRun(t, Options{}); st.RateLimits != nil {
+			t.Errorf("没有被限流，不该给出限流汇总: %+v", st.RateLimits)
+		}
+	})
+
+	t.Run("被中断", func(t *testing.T) {
+		fx := newFixture(t, map[string]string{"a.txt": "a", "b.txt": "b"})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited()}
+		fx.be.hook = func(string) { cancel() }
+
+		st, _ := Run(ctx, fx.be, fx.src, remoteBase, Options{Transfers: 1, Out: &strings.Builder{}})
+		if st.RateLimits != nil {
+			t.Errorf("中断的运行没有跑完，不该给出限流汇总: %+v", st.RateLimits)
+		}
+	})
+}
+
+// 同一段暂停里被拒的请求再多，等待时长也只计一次。
+func TestGate_PauseCountsSharedPauseOnce(t *testing.T) {
+	g := &gate{}
+	g.pause(compareReq, 5*time.Second)
+	g.pause(compareReq, 5*time.Second)
+	g.pause(uploadReq, 5*time.Second)
+	limits := g.limited()
+	if limits.Compare.Wait < 5*time.Second || limits.Compare.Wait >= 2*5*time.Second {
+		t.Errorf("比对的等待 %v 该是一个暂停时长，不随被拒的请求数累加", limits.Compare.Wait)
+	}
+	if limits.Compare.Count != 2 || limits.Upload.Count != 1 {
+		t.Errorf("次数 = %+v, want 比对 2 次、上传 1 次", *limits)
+	}
+}
+
+func TestRateLimits_Line(t *testing.T) {
+	for _, tc := range []struct {
+		limits RateLimits
+		want   string
+	}{
+		{RateLimits{Compare: RateLimitTally{Count: 3, Wait: 35 * time.Second}, Upload: RateLimitTally{Count: 5, Wait: 155 * time.Second}},
+			"限流: 比对 3 次（等待 35 秒），上传 5 次（等待 2 分 35 秒）"},
+		{RateLimits{Upload: RateLimitTally{Count: 1, Wait: 10 * time.Second}}, "限流: 上传 1 次（等待 10 秒）"},
+		{RateLimits{Compare: RateLimitTally{Count: 2, Wait: 15 * time.Second}}, "限流: 比对 2 次（等待 15 秒）"},
+	} {
+		if got := tc.limits.Line(); got != tc.want {
+			t.Errorf("Line() = %q, want %q", got, tc.want)
+		}
 	}
 }
 

@@ -261,6 +261,20 @@ func (t Timing) Line(dryRun bool) string {
 	return "耗时: " + strings.Join(append(segs, "共 "+formatDuration(t.Total)), "，")
 }
 
+// Line 把限流的汇总写成一行，只写发生过的那几种。
+func (r RateLimits) Line() string {
+	var segs []string
+	for _, k := range []struct {
+		kind  reqKind
+		tally RateLimitTally
+	}{{compareReq, r.Compare}, {uploadReq, r.Upload}} {
+		if k.tally.Count > 0 {
+			segs = append(segs, fmt.Sprintf("%s %d 次（等待 %s）", k.kind, k.tally.Count, formatPause(k.tally.Wait)))
+		}
+	}
+	return "限流: " + strings.Join(segs, "，")
+}
+
 // formatPause 写出限流后暂停的时长。暂停时长都是整秒，不到一分钟的整秒不带小数。
 func formatPause(d time.Duration) string {
 	if d%time.Second == 0 && d < time.Minute {
