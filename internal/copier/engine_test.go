@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -409,8 +410,13 @@ func TestRun_ListRateLimitPausesThenRetries(t *testing.T) {
 // shortBackoff 把限流后的暂停调到最短，免得测试真的等上几秒。
 func shortBackoff(t *testing.T) {
 	t.Helper()
+	setBackoff(t, time.Millisecond)
+}
+
+func setBackoff(t *testing.T, d time.Duration) {
+	t.Helper()
 	old := rateLimitBackoff
-	rateLimitBackoff = time.Millisecond
+	rateLimitBackoff = d
 	t.Cleanup(func() { rateLimitBackoff = old })
 }
 
@@ -765,7 +771,7 @@ func TestReportProgress_AlwaysPrintsFinalLine(t *testing.T) {
 		s.Uploaded = 1
 	})
 	stop, finished := make(chan struct{}), make(chan struct{})
-	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, &listing{}, time.Now())
+	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, &listing{}, new(uploadClock))
 	close(stop)
 	<-finished
 	got := out.String()
@@ -786,7 +792,7 @@ func TestReportProgress_ListingLine(t *testing.T) {
 
 	// 终端里只有一行“正在比对目标”；列举没完成就结束，不留结算行。
 	stop, finished := make(chan struct{}), make(chan struct{})
-	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, ls, time.Now())
+	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, ls, new(uploadClock))
 	close(stop)
 	<-finished
 	if got := out.String(); got != "正在比对目标: 已比对 1 / 共 3 个目录\n\x1b[1A\r\x1b[J" {
@@ -796,12 +802,59 @@ func TestReportProgress_ListingLine(t *testing.T) {
 	// 不是终端：什么都不显示。
 	out.Reset()
 	stop, finished = make(chan struct{}), make(chan struct{})
-	go reportProgress(stop, finished, &display{out: &out}, &total, c, ls, time.Now())
+	go reportProgress(stop, finished, &display{out: &out}, &total, c, ls, new(uploadClock))
 	close(stop)
 	<-finished
 	if got := out.String(); got != "" {
 		t.Errorf("非终端输出 = %q", got)
 	}
+}
+
+// transferSeconds 返回输出里传输行的用时，单位是秒。数值只用来比较相对关系。
+func transferSeconds(t *testing.T, out string) float64 {
+	t.Helper()
+	var line string
+	for l := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(l, "已传输: ") {
+			line = l
+		}
+	}
+	_, use, ok := strings.Cut(line, "，用时 ")
+	sec, _, _ := strings.Cut(use, " 秒，")
+	elapsed, err := strconv.ParseFloat(sec, 64)
+	if !ok || err != nil {
+		t.Fatalf("传输行里读不出用时: %q\n%s", line, out)
+	}
+	return elapsed
+}
+
+func TestRun_TransferLineTimesOnlyUpload(t *testing.T) {
+	t.Run("不含扫描源和比对目标", func(t *testing.T) {
+		// 列举目标花去 200 毫秒，上传本身几乎不花时间：传输行的用时因此不到整次运行的一半。
+		fx := newFixture(t, map[string]string{"a.txt": "a"})
+		fx.be.listHook = func(string) { time.Sleep(200 * time.Millisecond) }
+		var out strings.Builder
+		start := time.Now()
+		fx.mustRun(t, Options{Out: &out})
+		elapsed := transferSeconds(t, out.String())
+		if ran := time.Since(start).Seconds(); elapsed >= ran/2 {
+			t.Errorf("传输行的用时 %.1f 秒不该包含比对目标，整次运行 %.1f 秒:\n%s", elapsed, ran, out.String())
+		}
+	})
+
+	t.Run("包含因限流而暂停的时间", func(t *testing.T) {
+		// 上传被限流一次、暂停 100 毫秒：传输行的用时不少于暂停的时长。
+		setBackoff(t, 100*time.Millisecond)
+		fx := newFixture(t, map[string]string{"a.txt": "a"})
+		fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited()}
+		var out strings.Builder
+		if st := fx.mustRun(t, Options{Transfers: 1, Out: &out}); st.Uploaded != 1 {
+			t.Fatalf("%+v", st)
+		}
+		if elapsed := transferSeconds(t, out.String()); elapsed < 0.1 {
+			t.Errorf("传输行的用时 %.1f 秒不该扣掉限流的暂停:\n%s", elapsed, out.String())
+		}
+	})
 }
 
 // lockedBuffer 是可以边写边读的缓冲，供进度测试在另一个协程写入时取样。
@@ -828,7 +881,7 @@ func TestReportProgress_UpdatesWhileRunning(t *testing.T) {
 	total.Store(20)
 	c := &counter{}
 	stop, finished := make(chan struct{}), make(chan struct{})
-	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, &listing{}, time.Now())
+	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, &listing{}, new(uploadClock))
 	defer func() {
 		close(stop)
 		<-finished

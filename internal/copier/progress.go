@@ -165,17 +165,42 @@ func (d *display) erase() {
 	}
 }
 
+// uploadClock 是上传阶段的计时起点，传输行的用时和速度按它计算，不含扫描源和比对目标。
+type uploadClock struct {
+	mu    sync.Mutex
+	start time.Time // 零值表示还没开始上传
+}
+
+// begin 记下上传开始的时刻并返回它，此后 elapsed 才开始增长。
+func (u *uploadClock) begin() time.Time {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.start = time.Now()
+	return u.start
+}
+
+// elapsed 返回上传阶段的墙上时间，包含因限流而暂停的时间；还没开始上传时为 0。
+func (u *uploadClock) elapsed() time.Duration {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.start.IsZero() {
+		return 0
+	}
+	return time.Since(u.start)
+}
+
 // reportProgress 展示进度，直到 stop 关闭，返回时关闭 finished。
 // 列举目标期间，终端里的进度区只有一行“正在比对目标”，输出不是终端时不显示；
 // 列举没有完成就结束时也不留结算行，因为什么都没有传。
 // 上传期间终端里每 500ms 刷新底部的进度区：一行总量，加上每个正在复制的文件；
 // 结束时把它换成一行结算。输出不是终端时不刷新，只写结束时的结算行，
 // 逐个文件的行由 show 直接写出。
-func reportProgress(stop <-chan struct{}, finished chan<- struct{}, d *display, total *atomic.Int64, c *counter, ls *listing, start time.Time) {
+// 传输行里的用时和速度只按上传阶段计算，取自 clock；逐个文件那一行的用时是该文件自己的。
+func reportProgress(stop <-chan struct{}, finished chan<- struct{}, d *display, total *atomic.Int64, c *counter, ls *listing, clock *uploadClock) {
 	defer close(finished)
 	status := func(label string) string {
 		st := c.snapshot()
-		elapsed := time.Since(start)
+		elapsed := clock.elapsed()
 		speed := float64(st.Bytes) / max(elapsed.Seconds(), 0.001)
 		return fmt.Sprintf("%s %s / %s，已上传 %d 个，失败 %d，跳过 %d，用时 %s，速度 %s/s",
 			label, HumanBytes(st.Bytes), HumanBytes(total.Load()), st.Uploaded, st.Failed, st.Skipped,

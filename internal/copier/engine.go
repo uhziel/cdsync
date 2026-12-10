@@ -274,10 +274,11 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	d := newDisplay(opt.Out, true) // 终端里一律用进度区；dry-run 只用到列举阶段的那一行
 
 	stop, finished := make(chan struct{}), make(chan struct{})
+	clock := &uploadClock{}
 	if opt.DryRun {
 		close(finished)
 	} else {
-		go reportProgress(stop, finished, d, &total, c, ls, time.Now())
+		go reportProgress(stop, finished, d, &total, c, ls, clock)
 	}
 	finish := func() {
 		close(stop)
@@ -399,8 +400,8 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 
 	compareDone := time.Now()
 
-	// 4. 上传。
-	uploadStart := time.Now()
+	// 4. 上传。没有文件要传时也算走过上传阶段，只是几乎不花时间。
+	uploadStart := clock.begin()
 	tasks := make(chan task, opt.Transfers*4)
 	var wg sync.WaitGroup
 	for range opt.Transfers {

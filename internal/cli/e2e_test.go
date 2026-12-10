@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,11 +18,12 @@ import (
 
 // fakeBaidu 模拟开放平台的 OAuth 端点和 cdsync 用到的网盘接口。
 type fakeBaidu struct {
-	mu       sync.Mutex
-	polls    int
-	uploaded map[string]remoteFile // 目标路径 → 文件
-	lists    []string              // 列举和 MkdirAll 探测过的目录，按请求的先后
-	listFail string                // 设成某个目录后，列举它一律失败
+	mu        sync.Mutex
+	polls     int
+	uploaded  map[string]remoteFile // 目标路径 → 文件
+	lists     []string              // 列举和 MkdirAll 探测过的目录，按请求的先后
+	listFail  string                // 设成某个目录后，列举它一律失败
+	listDelay time.Duration         // 大于 0 时，每次列举都先停这么久
 }
 
 func (f *fakeBaidu) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +51,7 @@ func (f *fakeBaidu) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case q.Get("method") == "list" && q.Get("dir") == f.listFail:
 		json(`{"errno":-6,"errmsg":"access denied"}`)
 	case q.Get("method") == "list":
+		time.Sleep(f.listDelay)
 		f.lists = append(f.lists, q.Get("dir"))
 		json(f.listing(q.Get("dir")))
 	case r.URL.Path == "/rest/2.0/xpan/file" && r.Form.Get("isdir") == "1":
@@ -131,16 +134,33 @@ func (e *e2e) assert(code int, out string, wantCode int, wants ...string) {
 	}
 }
 
-// timingLine 返回输出里的耗时行。耗时的数值不参加断言。
-func timingLine(t *testing.T, out string) string {
+// lineWith 返回输出里以 prefix 开头的那一行。耗时的数值不参加断言。
+func lineWith(t *testing.T, out, prefix string) string {
 	t.Helper()
 	for line := range strings.SplitSeq(out, "\n") {
-		if strings.HasPrefix(line, "耗时: ") {
+		if strings.HasPrefix(line, prefix) {
 			return line
 		}
 	}
-	t.Fatalf("输出里没有耗时行:\n%s", out)
+	t.Fatalf("输出里没有以 %q 开头的行:\n%s", prefix, out)
 	return ""
+}
+
+// timingLine 返回输出里的耗时行。耗时的数值不参加断言。
+func timingLine(t *testing.T, out string) string {
+	t.Helper()
+	return lineWith(t, out, "耗时: ")
+}
+
+// seconds 解析 s 开头的用时（“0.4 秒……”），单位是秒。数值只用来比较相对关系。
+func seconds(t *testing.T, s string) float64 {
+	t.Helper()
+	sec, _, _ := strings.Cut(s, " 秒")
+	f, err := strconv.ParseFloat(sec, 64)
+	if err != nil {
+		t.Fatalf("解析用时 %q: %v", s, err)
+	}
+	return f
 }
 
 // assertSegments 断言耗时行恰好由 want 这些段按顺序组成，没有别的段。
@@ -230,6 +250,8 @@ func TestEndToEnd(t *testing.T) {
 		// 没有文件要上传，上传一段仍然打印。
 		assertTiming(t, out, "扫描源", "比对目标", "上传", "共")
 		assertListed(t, out, 2)
+		// 没有文件要上传时传输行照常给出，没有传任何字节，速度是 0。
+		e.assert(code, out, exitOK, "已传输: 0 B / 0 B，已上传 0 个，失败 0，跳过 0，用时 ", "，速度 0 B/s")
 	})
 
 	t.Run("file removed on target is uploaded again", func(t *testing.T) {
@@ -238,6 +260,20 @@ func TestEndToEnd(t *testing.T) {
 		e.assert(code, out, exitOK, "上传 1 个", "未变化 1 个")
 		if _, ok := e.srv.uploaded["/apps/cdsync/a.txt"]; !ok {
 			t.Error("a.txt 应该被重新上传")
+		}
+	})
+
+	t.Run("transfer line times only the upload", func(t *testing.T) {
+		// 每次列举都慢一些。传输行的用时若把比对目标也算进去，就不会小于耗时行里比对目标的耗时。
+		write(t, filepath.Join(e.src, "timed.txt"), "t", time.Unix(1_700_000_000, 0))
+		e.srv.listDelay = 200 * time.Millisecond
+		defer func() { e.srv.listDelay = 0 }()
+		code, out := e.copy()
+		e.assert(code, out, exitOK, "已传输: 1 B / 1 B，已上传 1 个，失败 0，跳过 0，用时 ", "，速度 ")
+		_, upload, _ := strings.Cut(lineWith(t, out, "已传输: "), "，用时 ")
+		_, compare, _ := strings.Cut(timingLine(t, out), "比对目标 ")
+		if seconds(t, upload) >= seconds(t, compare) {
+			t.Errorf("传输行的用时（%s）不该包含比对目标（%s）:\n%s", upload, compare, out)
 		}
 	})
 
