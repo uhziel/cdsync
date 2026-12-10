@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,15 +22,16 @@ import (
 // fakeBackend 模拟网盘：remote 是目标上现有的目录 → 其中的文件，键就是目标上存在的目录。
 // 它记录调用，并按目标目录（列举）或远端路径（上传）依次返回预设的错误。
 type fakeBackend struct {
-	mu       sync.Mutex
-	remote   map[string]map[string]backend.File // 目标目录 → 其中的文件
-	listErrs map[string][]error
-	errs     map[string][]error
-	hook     func(localPath string) // 上传时执行的回调，用来模拟文件被修改等情形
-	listHook func(dir string)       // 列举时执行的回调
-	uploads  []string
-	mkdirs   []string
-	lists    []string
+	mu        sync.Mutex
+	remote    map[string]map[string]backend.File // 目标目录 → 其中的文件
+	listErrs  map[string][]error
+	errs      map[string][]error
+	mkdirErrs map[string][]error     // 按远端路径依次返回预设的错误
+	hook      func(localPath string) // 上传时执行的回调，用来模拟文件被修改等情形
+	listHook  func(dir string)       // 列举时执行的回调
+	uploads   []string
+	mkdirs    []string
+	lists     []string
 }
 
 func (f *fakeBackend) MkdirAll(_ context.Context, dir string) error {
@@ -37,6 +39,10 @@ func (f *fakeBackend) MkdirAll(_ context.Context, dir string) error {
 	defer f.mu.Unlock()
 	f.mkdirs = append(f.mkdirs, dir)
 	f.mkdir(dir)
+	if q := f.mkdirErrs[dir]; len(q) > 0 {
+		f.mkdirErrs[dir] = q[1:]
+		return q[0]
+	}
 	return nil
 }
 
@@ -156,7 +162,12 @@ func newFixture(t *testing.T, files map[string]string) *fixture {
 	for i, name := range names {
 		write(t, filepath.Join(src, filepath.FromSlash(name)), files[name], time.Unix(int64(1_700_000_000+i), 0))
 	}
-	be := &fakeBackend{remote: map[string]map[string]backend.File{}, listErrs: map[string][]error{}, errs: map[string][]error{}}
+	be := &fakeBackend{
+		remote:    map[string]map[string]backend.File{},
+		listErrs:  map[string][]error{},
+		errs:      map[string][]error{},
+		mkdirErrs: map[string][]error{},
+	}
 	return &fixture{src: src, be: be}
 }
 
@@ -367,9 +378,7 @@ func rateLimited() error {
 }
 
 func TestRun_RateLimitPausesThenRetries(t *testing.T) {
-	old := rateLimitBackoff
-	rateLimitBackoff = time.Millisecond
-	t.Cleanup(func() { rateLimitBackoff = old })
+	shortBackoff(t)
 
 	fx := newFixture(t, map[string]string{"a.txt": "a"})
 	fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited(), rateLimited()}
@@ -386,9 +395,7 @@ func TestRun_RateLimitPausesThenRetries(t *testing.T) {
 }
 
 func TestRun_ListRateLimitPausesThenRetries(t *testing.T) {
-	old := rateLimitBackoff
-	rateLimitBackoff = time.Millisecond
-	t.Cleanup(func() { rateLimitBackoff = old })
+	shortBackoff(t)
 
 	fx := newFixture(t, map[string]string{"a.txt": "a"})
 	fx.be.listErrs["/apps/cdsync"] = []error{rateLimited(), rateLimited()}
@@ -400,10 +407,95 @@ func TestRun_ListRateLimitPausesThenRetries(t *testing.T) {
 	}
 }
 
-func TestRun_ListFailureAbortsBeforeAnyUpload(t *testing.T) {
+// shortBackoff 把限流后的暂停调到最短，免得测试真的等上几秒。
+func shortBackoff(t *testing.T) {
+	t.Helper()
+	setBackoff(t, time.Millisecond)
+}
+
+func setBackoff(t *testing.T, d time.Duration) {
+	t.Helper()
 	old := rateLimitBackoff
-	rateLimitBackoff = time.Millisecond
+	rateLimitBackoff = d
 	t.Cleanup(func() { rateLimitBackoff = old })
+}
+
+// rateLimitLines 取出输出里所有限流行。同一时刻有多个请求被拒时顺序不定，比较前先排序。
+func rateLimitLines(t *testing.T, out string) []string {
+	t.Helper()
+	var lines []string
+	for line := range strings.SplitSeq(out, "\n") {
+		if line, ok := strings.CutPrefix(line, "限流: "); ok {
+			lines = append(lines, line)
+		}
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+func TestRun_ListRateLimitIsReported(t *testing.T) {
+	shortBackoff(t)
+	for _, tc := range []struct {
+		name   string
+		dirs   []string // 被限流的目录
+		giveUp bool     // 每个目录一直被限流，直到重试次数用尽
+		want   []string
+		abort  bool // 整次运行作废，返回 ErrListFailed
+	}{
+		{name: "应用目录本身", dirs: []string{remoteBase}, want: []string{"比对 .，暂停 0.0 秒后重试"}},
+		{name: "子目录", dirs: []string{remoteBase + "/sub"}, want: []string{"比对 sub，暂停 0.0 秒后重试"}},
+		{
+			name: "多个请求被拒",
+			dirs: []string{remoteBase, remoteBase + "/sub"},
+			want: []string{"比对 .，暂停 0.0 秒后重试", "比对 sub，暂停 0.0 秒后重试"},
+		},
+		{
+			name:   "重试次数用尽",
+			dirs:   []string{remoteBase + "/sub"},
+			giveUp: true,
+			abort:  true,
+			// 最后一次失败不输出限流行，整次运行作废。
+			want: []string{
+				"比对 sub，暂停 0.0 秒后重试", "比对 sub，暂停 0.0 秒后重试", "比对 sub，暂停 0.0 秒后重试",
+				"比对 sub，暂停 0.0 秒后重试", "比对 sub，暂停 0.0 秒后重试",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 先让目标上有了 sub，它才会被列举。
+			fx := newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "b"})
+			fx.mustRun(t, Options{})
+			for _, dir := range tc.dirs {
+				errs := []error{rateLimited()}
+				if tc.giveUp {
+					errs = make([]error, maxRateLimitRetries+1)
+					for i := range errs {
+						errs[i] = rateLimited()
+					}
+				}
+				fx.be.listErrs[dir] = errs
+			}
+			var out strings.Builder
+			st, err := fx.run(t, Options{Out: &out})
+			if tc.abort {
+				if !errors.Is(err, ErrListFailed) {
+					t.Fatalf("应该返回 ErrListFailed，得到 %v", err)
+				}
+			} else if err != nil || st.Uploaded != 0 {
+				t.Fatalf("文件都没有变化: %+v, %v", st, err)
+			}
+			if tc.abort && st.RateLimits != nil {
+				t.Errorf("整次运行作废，不该给出限流汇总: %+v", st.RateLimits)
+			}
+			if got := rateLimitLines(t, out.String()); !slices.Equal(got, tc.want) {
+				t.Errorf("限流行 = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRun_ListFailureAbortsBeforeAnyUpload(t *testing.T) {
+	shortBackoff(t)
 
 	// sub 列举时一直被限流：重试 5 次后放弃。先让目标上有了这些目录，sub 才会被列举。
 	fx := newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "b"})
@@ -437,6 +529,145 @@ func assertListAborted(t *testing.T, fx *fixture, st *Stats, err error, dir stri
 	}
 	if st == nil || st.Uploaded != 0 {
 		t.Errorf("结算: %+v", st)
+	}
+}
+
+func TestRun_UploadRateLimitIsReported(t *testing.T) {
+	shortBackoff(t)
+	for _, tc := range []struct {
+		name    string
+		prepare func(fx *fixture)
+		want    []string
+		failed  int // 计入失败的文件数
+	}{
+		{
+			name: "没有被限流",
+			want: nil,
+		},
+		{
+			name: "上传",
+			prepare: func(fx *fixture) {
+				fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited()}
+				fx.be.errs["/apps/cdsync/sub/b.txt"] = []error{rateLimited()}
+			},
+			want: []string{"上传 a.txt，暂停 0.0 秒后重试", "上传 sub/b.txt，暂停 0.0 秒后重试"},
+		},
+		{
+			name: "为上传确认目录",
+			prepare: func(fx *fixture) {
+				fx.be.mkdirErrs["/apps/cdsync/sub"] = []error{rateLimited()}
+			},
+			want: []string{"上传 sub/b.txt，暂停 0.0 秒后重试"},
+		},
+		{
+			name: "重试次数用尽",
+			prepare: func(fx *fixture) {
+				fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited()}
+			},
+			// 最后一次失败不输出限流行，只按现有方式计入失败。
+			want: []string{
+				"上传 a.txt，暂停 0.0 秒后重试", "上传 a.txt，暂停 0.0 秒后重试", "上传 a.txt，暂停 0.0 秒后重试",
+				"上传 a.txt，暂停 0.0 秒后重试", "上传 a.txt，暂停 0.0 秒后重试",
+			},
+			failed: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "b"})
+			if tc.prepare != nil {
+				tc.prepare(fx)
+			}
+			var out strings.Builder
+			if st := fx.mustRun(t, Options{Transfers: 2, Out: &out}); st.Failed != int64(tc.failed) {
+				t.Errorf("失败的文件数 = %d, want %d: %+v", st.Failed, tc.failed, st)
+			}
+			if got := rateLimitLines(t, out.String()); !slices.Equal(got, tc.want) {
+				t.Errorf("限流行 = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRun_RateLimitSummarySeparatesCompareAndUpload(t *testing.T) {
+	const backoff = 100 * time.Millisecond
+	setBackoff(t, backoff)
+	// 先让目标上有了 sub，应用目录才会被列举，并且它要列一次。
+	fx := newFixture(t, map[string]string{"a.txt": "a", "sub/b.txt": "b"})
+	fx.mustRun(t, Options{})
+	fx.resetCalls()
+	fx.be.listErrs[remoteBase] = []error{rateLimited()}
+	fx.be.remove("/apps/cdsync/a.txt")
+	fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited(), rateLimited()}
+
+	st := fx.mustRun(t, Options{Transfers: 1})
+	if st.RateLimits == nil {
+		t.Fatalf("被限流过，应该给出限流汇总: %+v", st)
+	}
+	if st.RateLimits.Compare.Count != 1 || st.RateLimits.Upload.Count != 2 {
+		t.Errorf("次数 = %+v, want 比对 1 次、上传 2 次", *st.RateLimits)
+	}
+	compare, upload := st.RateLimits.Compare.Wait, st.RateLimits.Upload.Wait
+	// 比对只暂停了一次，至少等了一个暂停时长；上传暂停了两次，第二次翻倍，等得比比对的两倍还久。
+	if compare < backoff {
+		t.Errorf("比对的等待 %v 不到一个暂停时长 %v", compare, backoff)
+	}
+	if upload <= 2*compare {
+		t.Errorf("上传的等待 %v 该明显多于比对 %v 的两倍", upload, compare)
+	}
+}
+
+func TestRun_RateLimitSummaryOmitted(t *testing.T) {
+	shortBackoff(t)
+
+	t.Run("没有被限流", func(t *testing.T) {
+		fx := newFixture(t, map[string]string{"a.txt": "a"})
+		if st := fx.mustRun(t, Options{}); st.RateLimits != nil {
+			t.Errorf("没有被限流，不该给出限流汇总: %+v", st.RateLimits)
+		}
+	})
+
+	t.Run("被中断", func(t *testing.T) {
+		fx := newFixture(t, map[string]string{"a.txt": "a", "b.txt": "b"})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited()}
+		fx.be.hook = func(string) { cancel() }
+
+		st, _ := Run(ctx, fx.be, fx.src, remoteBase, Options{Transfers: 1, Out: &strings.Builder{}})
+		if st.RateLimits != nil {
+			t.Errorf("中断的运行没有跑完，不该给出限流汇总: %+v", st.RateLimits)
+		}
+	})
+}
+
+// 同一段暂停里被拒的请求再多，等待时长也只计一次。
+func TestGate_PauseCountsSharedPauseOnce(t *testing.T) {
+	g := &gate{}
+	g.pause(compareReq, 5*time.Second)
+	g.pause(compareReq, 5*time.Second)
+	g.pause(uploadReq, 5*time.Second)
+	limits := g.limited()
+	if limits.Compare.Wait < 5*time.Second || limits.Compare.Wait >= 2*5*time.Second {
+		t.Errorf("比对的等待 %v 该是一个暂停时长，不随被拒的请求数累加", limits.Compare.Wait)
+	}
+	if limits.Compare.Count != 2 || limits.Upload.Count != 1 {
+		t.Errorf("次数 = %+v, want 比对 2 次、上传 1 次", *limits)
+	}
+}
+
+func TestRateLimits_Line(t *testing.T) {
+	for _, tc := range []struct {
+		limits RateLimits
+		want   string
+	}{
+		{RateLimits{Compare: RateLimitTally{Count: 3, Wait: 35 * time.Second}, Upload: RateLimitTally{Count: 5, Wait: 155 * time.Second}},
+			"限流: 比对 3 次（等待 35 秒），上传 5 次（等待 2 分 35 秒）"},
+		{RateLimits{Upload: RateLimitTally{Count: 1, Wait: 10 * time.Second}}, "限流: 上传 1 次（等待 10 秒）"},
+		{RateLimits{Compare: RateLimitTally{Count: 2, Wait: 15 * time.Second}}, "限流: 比对 2 次（等待 15 秒）"},
+	} {
+		if got := tc.limits.Line(); got != tc.want {
+			t.Errorf("Line() = %q, want %q", got, tc.want)
+		}
 	}
 }
 
@@ -494,6 +725,9 @@ func TestRun_InterruptedKeepsCompletedProgress(t *testing.T) {
 	}
 	if _, ok := fx.be.get("/apps/cdsync/a.txt"); !ok {
 		t.Error("中断前已成功的文件应该在目标上")
+	}
+	if st.Timing != nil {
+		t.Error("中断的运行没有跑完，不该给出耗时")
 	}
 }
 
@@ -623,7 +857,7 @@ func TestReportProgress_AlwaysPrintsFinalLine(t *testing.T) {
 		s.Uploaded = 1
 	})
 	stop, finished := make(chan struct{}), make(chan struct{})
-	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, &listing{}, time.Now())
+	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, &listing{}, new(uploadClock))
 	close(stop)
 	<-finished
 	got := out.String()
@@ -644,7 +878,7 @@ func TestReportProgress_ListingLine(t *testing.T) {
 
 	// 终端里只有一行“正在比对目标”；列举没完成就结束，不留结算行。
 	stop, finished := make(chan struct{}), make(chan struct{})
-	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, ls, time.Now())
+	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, ls, new(uploadClock))
 	close(stop)
 	<-finished
 	if got := out.String(); got != "正在比对目标: 已比对 1 / 共 3 个目录\n\x1b[1A\r\x1b[J" {
@@ -654,12 +888,59 @@ func TestReportProgress_ListingLine(t *testing.T) {
 	// 不是终端：什么都不显示。
 	out.Reset()
 	stop, finished = make(chan struct{}), make(chan struct{})
-	go reportProgress(stop, finished, &display{out: &out}, &total, c, ls, time.Now())
+	go reportProgress(stop, finished, &display{out: &out}, &total, c, ls, new(uploadClock))
 	close(stop)
 	<-finished
 	if got := out.String(); got != "" {
 		t.Errorf("非终端输出 = %q", got)
 	}
+}
+
+// transferSeconds 返回输出里传输行的用时，单位是秒。数值只用来比较相对关系。
+func transferSeconds(t *testing.T, out string) float64 {
+	t.Helper()
+	var line string
+	for l := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(l, "已传输: ") {
+			line = l
+		}
+	}
+	_, use, ok := strings.Cut(line, "，用时 ")
+	sec, _, _ := strings.Cut(use, " 秒，")
+	elapsed, err := strconv.ParseFloat(sec, 64)
+	if !ok || err != nil {
+		t.Fatalf("传输行里读不出用时: %q\n%s", line, out)
+	}
+	return elapsed
+}
+
+func TestRun_TransferLineTimesOnlyUpload(t *testing.T) {
+	t.Run("不含扫描源和比对目标", func(t *testing.T) {
+		// 列举目标花去 200 毫秒，上传本身几乎不花时间：传输行的用时因此不到整次运行的一半。
+		fx := newFixture(t, map[string]string{"a.txt": "a"})
+		fx.be.listHook = func(string) { time.Sleep(200 * time.Millisecond) }
+		var out strings.Builder
+		start := time.Now()
+		fx.mustRun(t, Options{Out: &out})
+		elapsed := transferSeconds(t, out.String())
+		if ran := time.Since(start).Seconds(); elapsed >= ran/2 {
+			t.Errorf("传输行的用时 %.1f 秒不该包含比对目标，整次运行 %.1f 秒:\n%s", elapsed, ran, out.String())
+		}
+	})
+
+	t.Run("包含因限流而暂停的时间", func(t *testing.T) {
+		// 上传被限流一次、暂停 100 毫秒：传输行的用时不少于暂停的时长。
+		setBackoff(t, 100*time.Millisecond)
+		fx := newFixture(t, map[string]string{"a.txt": "a"})
+		fx.be.errs["/apps/cdsync/a.txt"] = []error{rateLimited()}
+		var out strings.Builder
+		if st := fx.mustRun(t, Options{Transfers: 1, Out: &out}); st.Uploaded != 1 {
+			t.Fatalf("%+v", st)
+		}
+		if elapsed := transferSeconds(t, out.String()); elapsed < 0.1 {
+			t.Errorf("传输行的用时 %.1f 秒不该扣掉限流的暂停:\n%s", elapsed, out.String())
+		}
+	})
 }
 
 // lockedBuffer 是可以边写边读的缓冲，供进度测试在另一个协程写入时取样。
@@ -686,7 +967,7 @@ func TestReportProgress_UpdatesWhileRunning(t *testing.T) {
 	total.Store(20)
 	c := &counter{}
 	stop, finished := make(chan struct{}), make(chan struct{})
-	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, &listing{}, time.Now())
+	go reportProgress(stop, finished, &display{out: &out, live: true}, &total, c, &listing{}, new(uploadClock))
 	defer func() {
 		close(stop)
 		<-finished
@@ -723,6 +1004,53 @@ func TestDisplay_LiveKeepsFileLinesAndPinsProgress(t *testing.T) {
 	}
 	if got := fileLine(fileStatus{rel: "a.txt", size: 2048, elapsed: time.Second}); got != "a.txt  2.0 KiB  用时 1.0 秒  2.0 KiB/s" {
 		t.Errorf("文件行 = %q", got)
+	}
+}
+
+func TestDisplay_LiveKeepsRateLimitLinesAndPinsProgress(t *testing.T) {
+	var out strings.Builder
+	d := &display{out: &out, live: true}
+	d.redraw = func() { d.draw("进度 1", "  正在复制 a") }
+	d.refresh()
+
+	// 终端里限流行留在屏幕上，进度区让位后画到它下面。
+	d.note(rateLimitLine("比对", "docs", 5*time.Second))
+	if got, want := out.String(), "进度 1\n  正在复制 a\n\x1b[2A\r\x1b[J限流: 比对 docs，暂停 5 秒后重试\n进度 1\n  正在复制 a\n"; got != want {
+		t.Errorf("终端输出 = %q, want %q", got, want)
+	}
+
+	// 不是终端：按先后顺序直接写出。
+	out.Reset()
+	(&display{out: &out}).note(rateLimitLine("上传", "photos/a.jpg", 10*time.Second))
+	if got, want := out.String(), "限流: 上传 photos/a.jpg，暂停 10 秒后重试\n"; got != want {
+		t.Errorf("非终端输出 = %q, want %q", got, want)
+	}
+}
+
+func TestDisplay_LiveListingHintSurvivesRateLimitLine(t *testing.T) {
+	// dry-run 没有进度协程，列举期间的提示也要在限流行之后重画，列完再擦掉。
+	var out strings.Builder
+	d := &display{out: &out, live: true}
+	d.showListing("正在比对目标")
+	d.note(rateLimitLine("比对", ".", 5*time.Second))
+	d.hideListing()
+	want := "正在比对目标\n\x1b[1A\r\x1b[J限流: 比对 .，暂停 5 秒后重试\n正在比对目标\n\x1b[1A\r\x1b[J"
+	if got := out.String(); got != want {
+		t.Errorf("终端输出 = %q, want %q", got, want)
+	}
+}
+
+func TestFormatPause(t *testing.T) {
+	// 暂停时长都是整秒，整秒不带小数；不足一分钟的才这样写。
+	for in, want := range map[time.Duration]string{
+		5 * time.Second:         "5 秒",
+		40 * time.Second:        "40 秒",
+		80 * time.Second:        "1 分 20 秒",
+		1500 * time.Millisecond: "1.5 秒",
+	} {
+		if got := formatPause(in); got != want {
+			t.Errorf("formatPause(%v) = %q, want %q", in, got, want)
+		}
 	}
 }
 

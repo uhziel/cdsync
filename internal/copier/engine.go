@@ -47,6 +47,33 @@ type Stats struct {
 	Filtered       int64    // 被过滤的文件、符号链接、整棵被剪掉的目录，以及超过大小规则的文件
 	FilteredBySize int64    // 其中被大小规则过滤的文件数，已计入 Filtered
 	Failures       []string // 每个失败文件的说明
+
+	// Timing 是各阶段的耗时，只在引擎跑到上传结束时给出；扫描源失败、比对目标失败或被中断时为 nil。
+	Timing *Timing
+
+	// RateLimits 是被限流的汇总，与 Timing 同时给出；没有被限流过时为 nil。
+	RateLimits *RateLimits
+}
+
+// RateLimits 是一次复制里被限流的汇总，比对和上传分开计。
+type RateLimits struct {
+	Compare RateLimitTally
+	Upload  RateLimitTally
+}
+
+// RateLimitTally 是一类请求被限流的次数，和因此一起暂停的总时长。
+type RateLimitTally struct {
+	Count int           // 被限流并且重试了的请求数，每个被拒的请求计一次
+	Wait  time.Duration // 这些请求一起暂停的总时长，同一段暂停只计一次
+}
+
+// Timing 是一次复制里各阶段的耗时。打开登录状态发生在引擎之前，不计时。
+type Timing struct {
+	Scan    time.Duration // 扫描源，从引擎开始运行时起算
+	Compare time.Duration // 比对目标，从开始列举目标起算，包含纯本地的变化判断
+	Upload  time.Duration // 上传，从开始投递第一个文件起算到最后一个文件结束
+	Total   time.Duration // 引擎运行的全程
+	Listed  int           // 实际向网盘发起过列举的目录数
 }
 
 type task struct {
@@ -62,6 +89,7 @@ type listing struct {
 	active atomic.Bool
 	done   atomic.Int64 // 已有结论的目录：列过的，或由上级目录断定为空的
 	total  atomic.Int64
+	listed atomic.Int64 // 实际向网盘发起过列举的目录数，重试和翻页不重复计
 }
 
 func (l *listing) line() string {
@@ -129,7 +157,7 @@ func buildTree(remoteBase string, dirs []string) (root *dirNode, nodes []*dirNod
 // 确实存在的子目录。不列的目录，它的子目录原样交给下一层。
 // 上级目录列举过了却没有某个子目录，它就不存在、是空的，连同它之下的目录都不用比对。
 // 任何一个目录列举失败就用 cancel 带上原因取消 lctx，返回 nil。
-func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.Backend, g *gate, checkers int, ls *listing, level []*dirNode) []*dirNode {
+func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.Backend, g *gate, checkers int, ls *listing, d *display, remoteBase string, level []*dirNode) []*dirNode {
 	var toList []*dirNode
 	for _, n := range level {
 		if n.worth() {
@@ -141,7 +169,7 @@ func listLevel(lctx context.Context, cancel context.CancelCauseFunc, be backend.
 	for range min(checkers, len(toList)) {
 		wg.Go(func() {
 			for n := range pending {
-				files, subdirs, err := listDir(lctx, be, g, n.dir)
+				files, subdirs, err := listDir(lctx, be, g, ls, d, targetRel(remoteBase, n.dir), n.dir)
 				if err != nil {
 					cancel(fmt.Errorf("%s: %w", n.dir, err))
 					return
@@ -210,10 +238,11 @@ func (c *counter) snapshot() Stats {
 	return c.st
 }
 
-// gate 让所有请求在限流后一起暂停。
+// gate 让所有请求在限流后一起暂停，并记下限流的次数和暂停了多久。
 type gate struct {
-	mu    sync.Mutex
-	until time.Time
+	mu     sync.Mutex
+	until  time.Time
+	limits RateLimits
 }
 
 func (g *gate) wait(ctx context.Context) error {
@@ -234,12 +263,39 @@ func (g *gate) wait(ctx context.Context) error {
 	}
 }
 
-func (g *gate) pauseFor(d time.Duration) {
+// pause 让所有请求从现在起暂停 d，已经有人在暂停中就顺延到更晚的时刻。
+// 这次限流记在 kind 名下；耽误的时间只算顺延出去的那一段，同一段暂停不按被暂停的请求数累加。
+func (g *gate) pause(kind reqKind, d time.Duration) {
 	g.mu.Lock()
-	if until := time.Now().Add(d); until.After(g.until) {
-		g.until = until
+	defer g.mu.Unlock()
+	t := &g.limits.Compare
+	if kind == uploadReq {
+		t = &g.limits.Upload
 	}
-	g.mu.Unlock()
+	t.Count++
+	now := time.Now()
+	until := now.Add(d)
+	if !until.After(g.until) {
+		return
+	}
+	// 已经有人在暂停中：只有超出原来暂停结束时刻的部分才是这次耽误的时间。
+	start := now
+	if g.until.After(start) {
+		start = g.until
+	}
+	t.Wait += until.Sub(start)
+	g.until = until
+}
+
+// limited 返回这次的限流汇总；没有被限流过时为 nil。
+func (g *gate) limited() *RateLimits {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.limits == (RateLimits{}) {
+		return nil
+	}
+	limits := g.limits
+	return &limits
 }
 
 // Run 扫描 src，把变化的文件上传到 remoteBase 之下。
@@ -253,6 +309,7 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 		opt.Transfers = 1
 	}
 	opt.Checkers = max(1, opt.Checkers)
+	start := time.Now()
 	c := &counter{}
 	g := &gate{}
 	var total atomic.Int64
@@ -260,10 +317,11 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	d := newDisplay(opt.Out, true) // 终端里一律用进度区；dry-run 只用到列举阶段的那一行
 
 	stop, finished := make(chan struct{}), make(chan struct{})
+	clock := &uploadClock{}
 	if opt.DryRun {
 		close(finished)
 	} else {
-		go reportProgress(stop, finished, d, &total, c, ls, time.Now())
+		go reportProgress(stop, finished, d, &total, c, ls, clock)
 	}
 	finish := func() {
 		close(stop)
@@ -338,6 +396,8 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 		}
 	}
 
+	scanDone := time.Now()
+
 	// 2. 列举目标。部分结果不可信，所以任何一个目录失败都整次作废。
 	// 按层级列举：上级目录列举过了，它没有的子目录必然是空的，不必再去问。
 	// 目标上还没有这些目录时，列一次应用目录就够了。
@@ -351,7 +411,7 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	lctx, cancel := context.WithCancelCause(ctx)
 	level := []*dirNode{root}
 	for len(level) > 0 && lctx.Err() == nil {
-		level = listLevel(lctx, cancel, be, g, opt.Checkers, ls, level)
+		level = listLevel(lctx, cancel, be, g, opt.Checkers, ls, d, remoteBase, level)
 	}
 	if opt.DryRun {
 		d.hideListing()
@@ -381,7 +441,10 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	}
 	c.add(func(s *Stats) { s.Unchanged += unchanged })
 
-	// 4. 上传。
+	compareDone := time.Now()
+
+	// 4. 上传。没有文件要传时也算走过上传阶段，只是几乎不花时间。
+	uploadStart := clock.begin()
 	tasks := make(chan task, opt.Transfers*4)
 	var wg sync.WaitGroup
 	for range opt.Transfers {
@@ -400,8 +463,19 @@ func Run(ctx context.Context, be backend.Backend, src, remoteBase string, opt Op
 	}
 	close(tasks)
 	wg.Wait()
+	tm := &Timing{
+		Scan:    scanDone.Sub(start),
+		Compare: compareDone.Sub(scanDone),
+		Upload:  time.Since(uploadStart),
+		Total:   time.Since(start),
+		Listed:  int(ls.listed.Load()),
+	}
 	finish()
 	st := c.snapshot()
+	if ctx.Err() == nil {
+		st.Timing = tm
+		st.RateLimits = g.limited()
+	}
 	return &st, nil
 }
 
@@ -419,7 +493,7 @@ func worker(ctx context.Context, be backend.Backend, tasks <-chan task, remoteBa
 			continue
 		}
 		c.begin(t.rel, t.size)
-		err := copyOne(ctx, be, g, t, remoteBase)
+		err := copyOne(ctx, be, g, t, remoteBase, d)
 		st := c.end(t.rel, err)
 		switch {
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -438,8 +512,18 @@ func worker(ctx context.Context, be backend.Backend, tasks <-chan task, remoteBa
 	}
 }
 
-// listDir 列举 dir，被限流时暂停后重试。
-func listDir(ctx context.Context, be backend.Backend, g *gate, dir string) (map[string]backend.File, map[string]bool, error) {
+// targetRel 返回目标上的目录相对于目标目录的写法，目标目录本身写作 .。
+func targetRel(remoteBase, dir string) string {
+	if rel, ok := strings.CutPrefix(dir, remoteBase+"/"); ok {
+		return rel
+	}
+	return "."
+}
+
+// listDir 列举 dir，被限流时暂停后重试。rel 是 dir 相对于目标目录的写法，用在限流行里。
+func listDir(ctx context.Context, be backend.Backend, g *gate, ls *listing, d *display, rel, dir string) (map[string]backend.File, map[string]bool, error) {
+	// 一个目录只在这里计一次：被限流后的重试不经过这里，翻页在后端里。
+	ls.listed.Add(1)
 	for attempt := 0; ; attempt++ {
 		if err := g.wait(ctx); err != nil {
 			return nil, nil, err
@@ -454,11 +538,27 @@ func listDir(ctx context.Context, be backend.Backend, g *gate, dir string) (map[
 		if backend.KindOf(err) != backend.KindRateLimited || attempt >= maxRateLimitRetries {
 			return nil, nil, err
 		}
-		g.pauseFor(rateLimitBackoff << attempt)
+		wait := rateLimitBackoff << attempt
+		d.note(rateLimitLine(compareReq, rel, wait))
+		g.pause(compareReq, wait)
 	}
 }
 
-func copyOne(ctx context.Context, be backend.Backend, g *gate, t task, remoteBase string) error {
+// reqKind 是会被限流的请求的种类，值就是它在限流行和汇总行里的叫法。
+type reqKind string
+
+const (
+	compareReq reqKind = "比对"
+	uploadReq  reqKind = "上传"
+)
+
+// rateLimitLine 写出一个请求被限流、即将暂停后重试的那一行。
+func rateLimitLine(kind reqKind, rel string, wait time.Duration) string {
+	return fmt.Sprintf("限流: %s %s，暂停 %s后重试", kind, rel, formatPause(wait))
+}
+
+// copyOne 上传 t，被限流时暂停后重试。确认目录和上传文件的请求都算作上传。
+func copyOne(ctx context.Context, be backend.Backend, g *gate, t task, remoteBase string, d *display) error {
 	remote := path.Join(remoteBase, t.rel)
 	for attempt := 0; ; attempt++ {
 		if err := g.wait(ctx); err != nil {
@@ -477,7 +577,9 @@ func copyOne(ctx context.Context, be backend.Backend, g *gate, t task, remoteBas
 		if backend.KindOf(err) != backend.KindRateLimited || attempt >= maxRateLimitRetries {
 			return err
 		}
-		g.pauseFor(rateLimitBackoff << attempt)
+		wait := rateLimitBackoff << attempt
+		d.note(rateLimitLine(uploadReq, t.rel, wait))
+		g.pause(uploadReq, wait)
 	}
 }
 
